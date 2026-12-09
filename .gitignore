@@ -1,0 +1,28 @@
+# ROS 2 build artifacts
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+third_party/Livox-SDK2/build/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local maps and point clouds
+*.pcd
+*.pgm
+*.bag
+*.db3
+maps/map.yaml
+maps/robot_positions.txt
+maps/topology.yaml
+maps/recorded_path.json
+maps/waypoints.json
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*.log
