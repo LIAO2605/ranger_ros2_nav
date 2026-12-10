@@ -621,18 +621,21 @@ class NavLauncherWindow(QMainWindow):
             )
             return
 
-        # 按当前选中的房间/地图动态生成命令
+        # 按当前选中的房间/地图动态生成命令（通过纯 ASCII 软链接 ~/maps/current 避免中文路径导致 Nav2 map_server 加载失败）
+        self._update_active_symlink()
+        active_dir = os.path.join(MAPS_DIR, "current")
+        active_yaml = os.path.join(active_dir, "map.yaml")
         cmd = row.command
         if key == "nav2":
-            cmd = f"{ROS_SETUP} && exec ros2 launch ranger_nav2 nav2_bringup.launch.py map:={shlex.quote(cur_yaml)} cloud_topic:=/livox/lidar use_rviz:=true"
+            cmd = f"{ROS_SETUP} && exec ros2 launch ranger_nav2 nav2_bringup.launch.py map:={shlex.quote(active_yaml)} cloud_topic:=/livox/lidar use_rviz:=true"
         elif key == "path_record":
-            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_recorder.py --output {shlex.quote(os.path.join(cur_dir, 'recorded_path.json'))}"
+            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_recorder.py --output {shlex.quote(os.path.join(active_dir, 'recorded_path.json'))}"
         elif key == "path_play":
-            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {shlex.quote(os.path.join(cur_dir, 'recorded_path.json'))}"
+            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {shlex.quote(os.path.join(active_dir, 'recorded_path.json'))}"
         elif key == "path_play_rev":
-            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {shlex.quote(os.path.join(cur_dir, 'recorded_path.json'))} --reverse"
+            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {shlex.quote(os.path.join(active_dir, 'recorded_path.json'))} --reverse"
         elif key == "tcp_bridge":
-            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 mobile_base_nav2_bridge.py --ros-args -p maps_dir:={shlex.quote(cur_dir)}"
+            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 mobile_base_nav2_bridge.py --ros-args -p maps_dir:={shlex.quote(active_dir)}"
 
         # 清理同模块可能残留的后台孤儿进程，防止出现双 ranger_base / 多 livox 导致 TF 来回跳变
         stale_patterns = {
