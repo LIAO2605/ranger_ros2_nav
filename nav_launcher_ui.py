@@ -4,6 +4,9 @@ ROS 2 Humble 导航与建图一键控制台 (PyQt5)
 面向 AgileX Ranger Mini 3.0 + Livox Mid-360s 移动机器人平台
 """
 import os
+import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -13,10 +16,12 @@ from PyQt5.QtCore import QProcess, QTimer, Qt
 from PyQt5.QtGui import QFont, QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
+    QComboBox,
     QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -118,6 +123,19 @@ QLabel#statusPill {
     border-radius: 10px;
     padding: 4px 10px;
     font-size: 12px;
+}
+QComboBox {
+    background-color: #0d1117;
+    color: #e6edf3;
+    border: 1px solid #3a475e;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 13px;
+}
+QComboBox QAbstractItemView {
+    background-color: #181c24;
+    color: #e6edf3;
+    selection-background-color: #263042;
 }
 """
 
@@ -309,9 +327,28 @@ class NavLauncherWindow(QMainWindow):
         svc_layout.addStretch(1)
         mid.addWidget(grp_services, 3)
 
-        # 右侧：硬件初始化 + 快捷工具
+        # 右侧：多房间地图管理 + 硬件初始化 + 快捷工具
         right_col = QVBoxLayout()
         right_col.setSpacing(10)
+
+        grp_maps = QGroupBox("多房间 / 地图切换（不同房间独立保存）")
+        maps_grid = QGridLayout(grp_maps)
+        maps_grid.setSpacing(8)
+
+        self.map_combo = QComboBox()
+        self.map_combo.currentIndexChanged.connect(self._on_map_changed)
+
+        btn_new_map = QPushButton("新建地图/房间")
+        btn_new_map.setObjectName("accentBtn")
+        btn_new_map.clicked.connect(self.create_new_map)
+
+        btn_del_map = QPushButton("删除当前")
+        btn_del_map.clicked.connect(self.delete_current_map)
+
+        maps_grid.addWidget(self.map_combo, 0, 0, 1, 2)
+        maps_grid.addWidget(btn_new_map, 1, 0)
+        maps_grid.addWidget(btn_del_map, 1, 1)
+        right_col.addWidget(grp_maps)
 
         grp_hw = QGroupBox("硬件准备（开机后按需点一次）")
         hw_grid = QGridLayout(grp_hw)
@@ -379,7 +416,108 @@ class NavLauncherWindow(QMainWindow):
 
         root.addWidget(grp_log, 1)
 
+        self._refresh_map_list()
         self.append_log("系统", "控制台已就绪。点击按钮即可启动或停止对应模块。")
+
+    def current_map_name(self) -> str:
+        name = self.map_combo.currentData()
+        return name if name else "default"
+
+    def current_map_dir(self) -> str:
+        name = self.current_map_name()
+        if name == "default":
+            return MAPS_DIR
+        return os.path.join(MAPS_DIR, name)
+
+    def current_map_yaml(self) -> str:
+        return os.path.join(self.current_map_dir(), "map.yaml")
+
+    def _update_active_symlink(self):
+        os.makedirs(MAPS_DIR, exist_ok=True)
+        link_path = os.path.join(MAPS_DIR, "current")
+        target = self.current_map_dir()
+        if os.path.abspath(target) == os.path.abspath(link_path):
+            return
+        try:
+            if os.path.islink(link_path) or os.path.exists(link_path):
+                os.unlink(link_path)
+            os.symlink(target, link_path)
+        except OSError:
+            pass
+
+    def _refresh_map_list(self, select_name: str | None = None):
+        os.makedirs(MAPS_DIR, exist_ok=True)
+        prev = select_name or self.map_combo.currentData()
+        self.map_combo.blockSignals(True)
+        self.map_combo.clear()
+
+        entries: list[tuple[str, str]] = []
+        if os.path.exists(os.path.join(MAPS_DIR, "map.yaml")):
+            entries.append(("default (默认根目录)  [✓ 2D就绪]", "default"))
+
+        for item in sorted(os.listdir(MAPS_DIR)):
+            if item == "current":
+                continue
+            full = os.path.join(MAPS_DIR, item)
+            if os.path.isdir(full):
+                has_2d = os.path.exists(os.path.join(full, "map.yaml"))
+                tag = "✓ 2D就绪" if has_2d else "待建图/待转2D"
+                entries.append((f"{item}  [{tag}]", item))
+
+        if not entries:
+            default_room = os.path.join(MAPS_DIR, "room_1")
+            os.makedirs(default_room, exist_ok=True)
+            entries.append(("room_1  [待建图/待转2D]", "room_1"))
+
+        for label, key in entries:
+            self.map_combo.addItem(label, key)
+
+        idx = self.map_combo.findData(prev)
+        self.map_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.map_combo.blockSignals(False)
+        self._update_active_symlink()
+
+    def _on_map_changed(self):
+        self._update_active_symlink()
+        self.refresh_hardware_status()
+        self.append_log("地图切换", f"当前房间/地图已切换为: [{self.current_map_name()}] ({self.current_map_dir()})")
+
+    def create_new_map(self):
+        raw, ok = QInputDialog.getText(
+            self,
+            "新建地图 / 房间",
+            "请输入新房间/地图名称（建议英文、数字或下划线，如 room_A、lab_101）：",
+        )
+        if not ok or not raw.strip():
+            return
+        name = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", raw.strip())
+        if not name or name in ("default", "current"):
+            QMessageBox.warning(self, "名称无效", "请使用其它地图名称（不能为 default 或 current）。")
+            return
+        new_dir = os.path.join(MAPS_DIR, name)
+        os.makedirs(new_dir, exist_ok=True)
+        self._refresh_map_list(select_name=name)
+        self.refresh_hardware_status()
+        self.append_log("地图管理", f"已创建并切换到新地图目录: {new_dir}")
+
+    def delete_current_map(self):
+        name = self.current_map_name()
+        if name == "default":
+            QMessageBox.information(self, "提示", "默认根目录地图不可直接删除。")
+            return
+        reply = QMessageBox.question(
+            self,
+            "确认删除地图",
+            f"确定要删除房间/地图「{name}」及其点位、轨迹文件吗？\n目录：{self.current_map_dir()}",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        shutil.rmtree(self.current_map_dir(), ignore_errors=True)
+        self._refresh_map_list()
+        self.refresh_hardware_status()
+        self.append_log("地图管理", f"已删除地图: {name}")
 
     def append_log(self, tag: str, text: str):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -442,16 +580,17 @@ class NavLauncherWindow(QMainWindow):
         except Exception:
             pass
 
-        # 3. 检查 2D 地图
-        if os.path.exists(MAP_YAML):
-            self.lbl_map.setText("● 2D 地图: 已就绪")
+        # 3. 检查当前选中的 2D 地图
+        map_name = self.current_map_name()
+        if os.path.exists(self.current_map_yaml()):
+            self.lbl_map.setText(f"● 地图 [{map_name}]: 2D就绪")
             self.lbl_map.setStyleSheet(
                 "background-color:#1b2e22; border:1px solid #3fb950; border-radius:10px; padding:4px 10px; color:#3fb950;"
             )
         else:
-            self.lbl_map.setText("● 2D 地图: 未生成")
+            self.lbl_map.setText(f"● 地图 [{map_name}]: 未转2D")
             self.lbl_map.setStyleSheet(
-                "background-color:#222936; border:1px solid #484f58; border-radius:10px; padding:4px 10px; color:#8b949e;"
+                "background-color:#332a18; border:1px solid #d29922; border-radius:10px; padding:4px 10px; color:#d29922;"
             )
 
     def toggle_service(self, key: str):
@@ -471,13 +610,29 @@ class NavLauncherWindow(QMainWindow):
                 self.append_log("系统", f"自动停止冲突模块: {self.service_rows[other].title}")
                 self.stop_service(other)
 
-        if key == "nav2" and not os.path.exists(MAP_YAML):
+        cur_dir = self.current_map_dir()
+        cur_yaml = self.current_map_yaml()
+
+        if key == "nav2" and not os.path.exists(cur_yaml):
             QMessageBox.warning(
                 self,
                 "未找到 2D 地图",
-                f"未检测到 {MAP_YAML}。\n请先建图并点击「保存 3D 点云地图」和「转换为 Nav2 2D 地图」。",
+                f"当前选中的地图 [{self.current_map_name()}] 尚未生成 2D 地图：\n{cur_yaml}\n\n请先建图并点击「保存 3D 点云地图」和「转换为 Nav2 2D 地图」。",
             )
             return
+
+        # 按当前选中的房间/地图动态生成命令
+        cmd = row.command
+        if key == "nav2":
+            cmd = f"{ROS_SETUP} && exec ros2 launch ranger_nav2 nav2_bringup.launch.py map:={shlex.quote(cur_yaml)} cloud_topic:=/livox/lidar use_rviz:=true"
+        elif key == "path_record":
+            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_recorder.py --output {shlex.quote(os.path.join(cur_dir, 'recorded_path.json'))}"
+        elif key == "path_play":
+            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {shlex.quote(os.path.join(cur_dir, 'recorded_path.json'))}"
+        elif key == "path_play_rev":
+            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {shlex.quote(os.path.join(cur_dir, 'recorded_path.json'))} --reverse"
+        elif key == "tcp_bridge":
+            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 mobile_base_nav2_bridge.py --ros-args -p maps_dir:={shlex.quote(cur_dir)}"
 
         # 清理同模块可能残留的后台孤儿进程，防止出现双 ranger_base / 多 livox 导致 TF 来回跳变
         stale_patterns = {
@@ -505,7 +660,7 @@ class NavLauncherWindow(QMainWindow):
         proc.finished.connect(lambda code, status, k=key: self._on_service_finished(k, code))
 
         # 使用 setsid 让每个服务拥有独立进程组，停止时可彻底清理所有子进程
-        proc.start("setsid", ["bash", "-lc", row.command])
+        proc.start("setsid", ["bash", "-lc", cmd])
         self.processes[key] = proc
         row.set_running(True)
         self.append_log(row.title, f"正在启动... (PID {proc.processId()})")
@@ -589,23 +744,35 @@ class NavLauncherWindow(QMainWindow):
         self._run_oneshot("软件急停", "bash", ["-lc", cmd])
 
     def record_waypoint(self):
-        cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 record_waypoint.py --maps-dir {MAPS_DIR}"
-        self._run_oneshot("记录点位", "bash", ["-lc", cmd])
+        cur_dir = self.current_map_dir()
+        cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 record_waypoint.py --maps-dir {shlex.quote(cur_dir)}"
+        self._run_oneshot(f"记录点位[{self.current_map_name()}]", "bash", ["-lc", cmd])
 
     def build_topology(self):
-        cmd = f"python3 {TOPOLOGY_SCRIPT} --maps-dir {MAPS_DIR}"
-        self._run_oneshot("生成拓扑图", "bash", ["-lc", cmd])
+        cur_dir = self.current_map_dir()
+        cmd = f"python3 {TOPOLOGY_SCRIPT} --maps-dir {shlex.quote(cur_dir)}"
+        self._run_oneshot(f"生成拓扑[{self.current_map_name()}]", "bash", ["-lc", cmd])
 
     def check_chassis_state(self):
         cmd = f"{ROS_SETUP} && timeout 3 ros2 topic echo --once /system_state"
         self._run_oneshot("底盘状态", "bash", ["-lc", cmd])
 
     def save_3d_map(self):
-        cmd = f"{ROS_SETUP} && ros2 service call /map_save std_srvs/srv/Trigger '{{}}'"
-        self._run_oneshot("保存 3D 地图", "bash", ["-lc", cmd])
+        cur_dir = self.current_map_dir()
+        dest_pcd = os.path.join(cur_dir, "scans.pcd")
+        cmd = (
+            f"{ROS_SETUP} && ros2 service call /map_save std_srvs/srv/Trigger '{{}}' && "
+            f"mkdir -p {shlex.quote(cur_dir)} && "
+            f"for f in {shlex.quote(os.path.join(WS_ROOT, 'test.pcd'))} {shlex.quote(os.path.expanduser('~/test.pcd'))} {shlex.quote(PCD_PATH)}; do "
+            f"[ -f \"$f\" ] && cp -f \"$f\" {shlex.quote(dest_pcd)} && echo \"已备份 3D 点云到: {dest_pcd}\" && break; "
+            f"done"
+        )
+        self._run_oneshot(f"保存 3D 地图[{self.current_map_name()}]", "bash", ["-lc", cmd])
 
     def _find_latest_pcd(self) -> str | None:
+        cur_pcd = os.path.join(self.current_map_dir(), "scans.pcd")
         candidates = [
+            cur_pcd,
             os.path.join(WS_ROOT, "test.pcd"),
             os.path.expanduser("~/test.pcd"),
             PCD_PATH,
@@ -625,12 +792,15 @@ class NavLauncherWindow(QMainWindow):
                 "未检测到已保存的 .pcd 地图文件。\n\n请先运行 FAST-LIO2 建图并点击「保存 3D 点云地图」。",
             )
             return
-        self.append_log("PCD 转 2D 地图", f"使用点云文件: {pcd_file}")
+        cur_dir = self.current_map_dir()
+        map_name = self.current_map_name()
+        self.append_log("PCD 转 2D 地图", f"目标房间: [{map_name}] | 使用点云文件: {pcd_file}")
         cmd = (
-            f"mkdir -p {MAPS_DIR} && "
-            f"python3 {PCD2PGM_SCRIPT} {pcd_file} -o {MAPS_DIR} -n map --z-min 0.15 --z-max 1.5"
+            f"mkdir -p {shlex.quote(cur_dir)} && "
+            f"python3 {PCD2PGM_SCRIPT} {shlex.quote(pcd_file)} -o {shlex.quote(cur_dir)} -n map --z-min 0.15 --z-max 1.5"
         )
-        self._run_oneshot("PCD 转 2D 地图", "bash", ["-lc", cmd])
+        self._run_oneshot(f"PCD 转 2D[{map_name}]", "bash", ["-lc", cmd])
+        QTimer.singleShot(2500, lambda: self._refresh_map_list(select_name=map_name))
 
     def open_teleop_terminal(self):
         cmd = f"{ROS_SETUP} && ros2 run teleop_twist_keyboard teleop_twist_keyboard; exec bash"
