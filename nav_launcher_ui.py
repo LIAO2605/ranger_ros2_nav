@@ -62,13 +62,13 @@ LIGHT_STYLE = """
 QWidget {
     background: #F5F7FA;
     color: #182230;
-    font-family: "Ma Shan Zheng", "AR PL UKai CN", "Noto Sans CJK SC", sans-serif;
-    font-size: 17px;
+    font-family: "LXGW WenKai", "AR PL UKai CN", "Noto Sans CJK SC", sans-serif;
+    font-size: 15px;
 }
 QLabel#pageTitle {
     color: #101828;
-    font-size: 28px;
-    font-weight: 400;
+    font-size: 24px;
+    font-weight: 700;
 }
 QLabel#subTitle {
     color: #667085;
@@ -1544,16 +1544,16 @@ class NavLauncherWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    # 加载随工程自带的「马善政毛笔书法体」中文字体（免系统安装，跨电脑生效）
-    font_path = os.path.join(WS_ROOT, "assets", "fonts", "MaShanZheng-Regular.ttf")
+    # 加载随工程自带的「霞鹜文楷 (LXGW WenKai)」中文字体（免系统安装，跨电脑生效）
+    font_path = os.path.join(WS_ROOT, "assets", "fonts", "LXGWWenKai-Regular.ttf")
     style = LIGHT_STYLE
     if os.path.exists(font_path):
         fid = QFontDatabase.addApplicationFont(font_path)
         families = QFontDatabase.applicationFontFamilies(fid)
         if families:
             fam = families[0]
-            app.setFont(QFont(fam, 13))
-            style = style.replace('"Ma Shan Zheng"', f'"{fam}"')
+            app.setFont(QFont(fam, 11))
+            style = style.replace('"LXGW WenKai"', f'"{fam}"')
     app.setStyleSheet(style)
     win = NavLauncherWindow()
     win.show()
