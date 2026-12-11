@@ -3,6 +3,8 @@
 ROS 2 Humble 导航与建图一键控制台 (PyQt5)
 面向 AgileX Ranger Mini 3.0 + Livox Mid-360s 移动机器人平台
 """
+import json
+import math
 import os
 import re
 import shlex
@@ -23,6 +25,8 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -45,6 +49,7 @@ ROS_SETUP = (
 PCD_PATH = f"{WS_ROOT}/ros2_ws/src/FAST_LIO_ROS2/PCD/scans.pcd"
 PCD2PGM_SCRIPT = f"{WS_ROOT}/ros2_ws/scripts/pcd2pgm.py"
 TOPOLOGY_SCRIPT = f"{WS_ROOT}/ros2_ws/scripts/build_topology.py"
+MAP_EDITOR_SCRIPT = f"{WS_ROOT}/map_editor_ui.py"
 MAPS_DIR = os.path.expanduser("~/maps")
 MAP_YAML = os.path.join(MAPS_DIR, "map.yaml")
 
@@ -136,6 +141,22 @@ QComboBox QAbstractItemView {
     background-color: #181c24;
     color: #e6edf3;
     selection-background-color: #263042;
+}
+QListWidget {
+    background-color: #0d1117;
+    color: #e6edf3;
+    border: 1px solid #2d3545;
+    border-radius: 6px;
+    padding: 4px;
+    font-size: 12px;
+}
+QListWidget::item {
+    padding: 4px 6px;
+    border-radius: 4px;
+}
+QListWidget::item:selected {
+    background-color: #263042;
+    color: #ffffff;
 }
 """
 
@@ -379,10 +400,10 @@ class NavLauncherWindow(QMainWindow):
         btn_pcd2pgm = QPushButton("2. 转换为 Nav2 2D 地图 (pcd2pgm)")
         btn_pcd2pgm.clicked.connect(self.convert_pcd_to_pgm)
 
-        btn_record_wp = QPushButton("3. 记录当前点位 (robot_positions)")
-        btn_record_wp.clicked.connect(self.record_waypoint)
+        btn_edit_map = QPushButton("2.5 2D 地图一键修图 (去噪/画禁行区)")
+        btn_edit_map.clicked.connect(self.open_map_editor)
 
-        btn_build_topo = QPushButton("4. 生成防穿墙拓扑图 (topology.yaml)")
+        btn_build_topo = QPushButton("生成防穿墙拓扑图 (topology.yaml)")
         btn_build_topo.clicked.connect(self.build_topology)
 
         btn_teleop = QPushButton("打开键盘遥控终端 (teleop)")
@@ -390,10 +411,43 @@ class NavLauncherWindow(QMainWindow):
 
         tools_grid.addWidget(btn_save_pcd, 0, 0)
         tools_grid.addWidget(btn_pcd2pgm, 1, 0)
-        tools_grid.addWidget(btn_record_wp, 2, 0)
+        tools_grid.addWidget(btn_edit_map, 2, 0)
         tools_grid.addWidget(btn_build_topo, 3, 0)
         tools_grid.addWidget(btn_teleop, 4, 0)
         right_col.addWidget(grp_tools)
+
+        # 点位可视化列表（一键前往 / 定位到此点 / 录点 / 删除）
+        grp_wp = QGroupBox("当前房间点位列表")
+        wp_layout = QVBoxLayout(grp_wp)
+        wp_layout.setSpacing(6)
+
+        self.wp_list = QListWidget()
+        self.wp_list.setMinimumHeight(110)
+        self.wp_list.setMaximumHeight(160)
+        wp_layout.addWidget(self.wp_list)
+
+        wp_btns = QGridLayout()
+        wp_btns.setSpacing(6)
+
+        btn_wp_add = QPushButton("录当前点(起名)")
+        btn_wp_add.setObjectName("accentBtn")
+        btn_wp_add.clicked.connect(self.record_waypoint)
+
+        btn_wp_go = QPushButton("一键前往")
+        btn_wp_go.clicked.connect(self.goto_selected_waypoint)
+
+        btn_wp_init = QPushButton("定位到此点")
+        btn_wp_init.clicked.connect(self.localize_to_selected_waypoint)
+
+        btn_wp_del = QPushButton("删除点位")
+        btn_wp_del.clicked.connect(self.delete_selected_waypoint)
+
+        wp_btns.addWidget(btn_wp_add, 0, 0)
+        wp_btns.addWidget(btn_wp_go, 0, 1)
+        wp_btns.addWidget(btn_wp_init, 1, 0)
+        wp_btns.addWidget(btn_wp_del, 1, 1)
+        wp_layout.addLayout(wp_btns)
+        right_col.addWidget(grp_wp)
 
         right_col.addStretch(1)
         mid.addLayout(right_col, 2)
@@ -417,6 +471,7 @@ class NavLauncherWindow(QMainWindow):
         root.addWidget(grp_log, 1)
 
         self._refresh_map_list()
+        self._refresh_waypoint_list()
         self.append_log("系统", "控制台已就绪。点击按钮即可启动或停止对应模块。")
 
     def current_map_name(self) -> str:
@@ -480,6 +535,7 @@ class NavLauncherWindow(QMainWindow):
     def _on_map_changed(self):
         self._update_active_symlink()
         self.refresh_hardware_status()
+        self._refresh_waypoint_list()
         self.append_log("地图切换", f"当前房间/地图已切换为: [{self.current_map_name()}] ({self.current_map_dir()})")
 
     def create_new_map(self):
@@ -746,10 +802,166 @@ class NavLauncherWindow(QMainWindow):
         cmd = f"{ROS_SETUP} && ros2 service call /cmd_vel_arbiter/set_estop std_srvs/srv/SetBool '{{data: {val}}}'"
         self._run_oneshot("软件急停", "bash", ["-lc", cmd])
 
-    def record_waypoint(self):
+    def _load_room_waypoints(self) -> list[dict]:
         cur_dir = self.current_map_dir()
-        cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 record_waypoint.py --maps-dir {shlex.quote(cur_dir)}"
+        pos_file = os.path.join(cur_dir, "robot_positions.txt")
+        wp_file = os.path.join(cur_dir, "waypoints.json")
+        items: list[dict] = []
+
+        if os.path.exists(pos_file):
+            with open(pos_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    parts = s.split()
+                    if len(parts) >= 6:
+                        items.append({
+                            "id": len(items),
+                            "x": float(parts[0]),
+                            "y": float(parts[1]),
+                            "z": float(parts[2]),
+                            "roll": float(parts[3]),
+                            "pitch": float(parts[4]),
+                            "yaw": float(parts[5]),
+                            "label": " ".join(parts[6:]) if len(parts) > 6 else "",
+                        })
+            return items
+
+        if os.path.exists(wp_file):
+            try:
+                with open(wp_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                for k, v in data.items():
+                    items.append({
+                        "id": int(k) if str(k).isdigit() else len(items),
+                        "x": float(v.get("x", 0.0)),
+                        "y": float(v.get("y", 0.0)),
+                        "z": 0.0,
+                        "roll": 0.0,
+                        "pitch": 0.0,
+                        "yaw": float(v.get("yaw", 0.0)),
+                        "label": str(v.get("label", "")),
+                    })
+            except Exception:
+                pass
+        return items
+
+    def _save_room_waypoints(self, items: list[dict]):
+        cur_dir = self.current_map_dir()
+        os.makedirs(cur_dir, exist_ok=True)
+        pos_file = os.path.join(cur_dir, "robot_positions.txt")
+        wp_file = os.path.join(cur_dir, "waypoints.json")
+        wp_json = {}
+        with open(pos_file, "w", encoding="utf-8") as f:
+            for idx, it in enumerate(items):
+                lbl = it.get("label", "").strip()
+                suffix = f" {lbl}" if lbl else ""
+                f.write(
+                    f"{it['x']:.4f} {it['y']:.4f} {it.get('z', 0.0):.4f} "
+                    f"{it.get('roll', 0.0):.4f} {it.get('pitch', 0.0):.4f} {it['yaw']:.4f}{suffix}\n"
+                )
+                wp_json[str(idx)] = {
+                    "x": round(it["x"], 4),
+                    "y": round(it["y"], 4),
+                    "yaw": round(it["yaw"], 4),
+                    "label": lbl,
+                }
+        with open(wp_file, "w", encoding="utf-8") as f:
+            json.dump(wp_json, f, indent=2, ensure_ascii=False)
+
+    def _refresh_waypoint_list(self):
+        self.wp_list.clear()
+        items = self._load_room_waypoints()
+        for idx, it in enumerate(items):
+            name = it["label"] or f"点位 {idx}"
+            deg = math.degrees(it["yaw"])
+            row_item = QListWidgetItem(f"[{idx}] {name}  ({it['x']:.2f}, {it['y']:.2f}, {deg:.0f}°)")
+            row_item.setData(Qt.UserRole, it)
+            self.wp_list.addItem(row_item)
+
+    def _get_selected_waypoint(self) -> dict | None:
+        item = self.wp_list.currentItem()
+        if not item:
+            QMessageBox.information(self, "提示", "请先在点位列表中选中一个点位。")
+            return None
+        return item.data(Qt.UserRole)
+
+    def record_waypoint(self):
+        label, ok = QInputDialog.getText(
+            self,
+            "记录当前点位",
+            f"为房间 [{self.current_map_name()}] 的当前点位起个名字（可留空，如：门口、实验台1、充电桩）：",
+        )
+        if not ok:
+            return
+        cur_dir = self.current_map_dir()
+        label_clean = label.strip().replace(" ", "_")
+        label_arg = f" --label {shlex.quote(label_clean)}" if label_clean else ""
+        cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 record_waypoint.py --maps-dir {shlex.quote(cur_dir)}{label_arg}"
         self._run_oneshot(f"记录点位[{self.current_map_name()}]", "bash", ["-lc", cmd])
+        QTimer.singleShot(2800, self._refresh_waypoint_list)
+
+    def goto_selected_waypoint(self):
+        wp = self._get_selected_waypoint()
+        if not wp:
+            return
+        self._update_active_symlink()
+        active_dir = os.path.join(MAPS_DIR, "current")
+        wp_id = int(wp["id"])
+        name = wp.get("label") or f"点位 {wp_id}"
+        cmd = (
+            f"{ROS_SETUP} && ros2 run ranger_nav2 ros2_nav_cli.py goto "
+            f"--id {wp_id} --cid {wp_id} --maps-dir {shlex.quote(active_dir)}"
+        )
+        self._run_oneshot(f"前往[{name}]", "bash", ["-lc", cmd])
+
+    def localize_to_selected_waypoint(self):
+        wp = self._get_selected_waypoint()
+        if not wp:
+            return
+        name = wp.get("label") or f"点位 {wp['id']}"
+        cmd = (
+            f"{ROS_SETUP} && ros2 run ranger_nav2 set_initial_pose.py "
+            f"--x {wp['x']:.4f} --y {wp['y']:.4f} --yaw {wp['yaw']:.4f}"
+        )
+        self._run_oneshot(f"定位到[{name}]", "bash", ["-lc", cmd])
+
+    def delete_selected_waypoint(self):
+        row = self.wp_list.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "提示", "请先选中要删除的点位。")
+            return
+        items = self._load_room_waypoints()
+        if row >= len(items):
+            return
+        target = items[row]
+        name = target.get("label") or f"点位 {row}"
+        reply = QMessageBox.question(
+            self,
+            "确认删除点位",
+            f"确定要删除 [{row}] {name} 吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        items.pop(row)
+        self._save_room_waypoints(items)
+        self._refresh_waypoint_list()
+        self.append_log("点位管理", f"已删除点位: [{row}] {name}")
+
+    def open_map_editor(self):
+        pgm_path = os.path.join(self.current_map_dir(), "map.pgm")
+        if not os.path.exists(pgm_path):
+            QMessageBox.warning(
+                self,
+                "未找到 2D 地图",
+                f"当前房间 [{self.current_map_name()}] 尚未生成 map.pgm：\n{pgm_path}\n\n请先建图并点击「2. 转换为 Nav2 2D 地图」。",
+            )
+            return
+        subprocess.Popen(["python3", MAP_EDITOR_SCRIPT, pgm_path])
+        self.append_log("2D 地图修图", f"已打开修图工具: {pgm_path}")
 
     def build_topology(self):
         cur_dir = self.current_map_dir()

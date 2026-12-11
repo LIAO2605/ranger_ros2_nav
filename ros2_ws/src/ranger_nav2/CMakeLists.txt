@@ -15,6 +15,7 @@ install(PROGRAMS
   scripts/ros2_nav_cli.py
   scripts/path_recorder.py
   scripts/path_player.py
+  scripts/set_initial_pose.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
