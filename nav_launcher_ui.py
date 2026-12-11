@@ -15,13 +15,14 @@ import sys
 import tarfile
 from datetime import datetime
 
-from PyQt5.QtCore import QProcess, QTimer, Qt
-from PyQt5.QtGui import QColor, QPainter, QTextCursor
+from PyQt5.QtCore import QEasingCurve, QPointF, QProcess, QPropertyAnimation, QTimer, Qt, pyqtProperty
+from PyQt5.QtGui import QColor, QPainter, QPainterPath, QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
     QComboBox,
     QFileDialog,
     QFrame,
+    QGraphicsDropShadowEffect,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -210,6 +211,123 @@ QTabBar::tab:hover {
     color: #101828;
 }
 """
+
+
+class AnimatedButton(QPushButton):
+    """带悬浮柔和投影、点击水波纹扩散、运行中呼吸微光动效的按钮。"""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self.setCursor(Qt.PointingHandCursor)
+
+        # 悬浮柔和阴影
+        self._shadow = QGraphicsDropShadowEffect(self)
+        self._shadow.setBlurRadius(0)
+        self._shadow.setOffset(0, 0)
+        self._shadow.setColor(QColor(23, 105, 224, 55))
+        self.setGraphicsEffect(self._shadow)
+
+        self._shadow_anim = QPropertyAnimation(self._shadow, b"blurRadius", self)
+        self._shadow_anim.setDuration(160)
+        self._shadow_anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        # 点击水波纹动画
+        self._ripple_progress = 0.0
+        self._ripple_center = QPointF(0, 0)
+        self._ripple_anim = QPropertyAnimation(self, b"rippleProgress", self)
+        self._ripple_anim.setDuration(340)
+        self._ripple_anim.setStartValue(0.0)
+        self._ripple_anim.setEndValue(1.0)
+        self._ripple_anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        # 运行中呼吸微光
+        self._pulse_phase = 0
+        self._pulse_timer = QTimer(self)
+        self._pulse_timer.timeout.connect(self._on_pulse)
+
+    @pyqtProperty(float)
+    def rippleProgress(self) -> float:
+        return self._ripple_progress
+
+    @rippleProgress.setter
+    def rippleProgress(self, val: float):
+        self._ripple_progress = val
+        self.update()
+
+    def set_pulse(self, active: bool):
+        if active and not self._pulse_timer.isActive():
+            self._pulse_phase = 0
+            self._pulse_timer.start(80)
+        elif not active and self._pulse_timer.isActive():
+            self._pulse_timer.stop()
+            self._pulse_phase = 0
+            self.update()
+
+    def _on_pulse(self):
+        self._pulse_phase = (self._pulse_phase + 1) % 24
+        self.update()
+
+    def enterEvent(self, event):
+        if self.property("danger") or self.property("estopActive") == "true":
+            self._shadow.setColor(QColor(217, 45, 32, 65))
+        elif self.property("running") == "true":
+            self._shadow.setColor(QColor(6, 118, 71, 65))
+        else:
+            self._shadow.setColor(QColor(23, 105, 224, 65))
+        self._shadow.setOffset(0, 3)
+        self._shadow_anim.stop()
+        self._shadow_anim.setStartValue(self._shadow.blurRadius())
+        self._shadow_anim.setEndValue(14)
+        self._shadow_anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._shadow_anim.stop()
+        self._shadow_anim.setStartValue(self._shadow.blurRadius())
+        self._shadow_anim.setEndValue(0)
+        self._shadow_anim.start()
+        self._shadow.setOffset(0, 0)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._ripple_center = QPointF(event.pos())
+            self._ripple_anim.stop()
+            self._ripple_anim.start()
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        clip = QPainterPath()
+        clip.addRoundedRect(1, 1, self.width() - 2, self.height() - 2, 7, 7)
+        p.setClipPath(clip)
+
+        # 运行中柔和呼吸微光
+        if self._pulse_timer.isActive():
+            wave = 0.5 - 0.5 * math.cos(2.0 * math.pi * self._pulse_phase / 24.0)
+            alpha = int(16 + wave * 34)
+            col = QColor(217, 45, 32, alpha) if self.property("estopActive") == "true" else QColor(16, 185, 129, alpha)
+            p.fillRect(self.rect(), col)
+
+        # 点击水波纹
+        if 0.0 < self._ripple_progress < 1.0:
+            max_r = math.hypot(self.width(), self.height()) * 0.85
+            r = max_r * self._ripple_progress
+            alpha = int(95 * (1.0 - self._ripple_progress))
+            if self.property("primary") or self.property("estopActive") == "true":
+                col = QColor(255, 255, 255, alpha)
+            elif self.property("danger"):
+                col = QColor(217, 45, 32, alpha)
+            elif self.property("running") == "true":
+                col = QColor(6, 118, 71, alpha)
+            else:
+                col = QColor(23, 105, 224, alpha)
+            p.setPen(Qt.NoPen)
+            p.setBrush(col)
+            p.drawEllipse(self._ripple_center, r, r)
+        p.end()
 
 
 class PixelSkyBanner(QWidget):
@@ -511,8 +629,8 @@ class NavLauncherWindow(QMainWindow):
         lbl.setAlignment(Qt.AlignCenter)
         return lbl
 
-    def _make_service_btn(self, key: str, idle_text: str, run_text: str, primary: bool = False) -> QPushButton:
-        btn = QPushButton(idle_text)
+    def _make_service_btn(self, key: str, idle_text: str, run_text: str, primary: bool = False) -> AnimatedButton:
+        btn = AnimatedButton(idle_text)
         if primary:
             btn.setProperty("primary", True)
         btn.clicked.connect(lambda: self.toggle_service(key))
@@ -572,10 +690,10 @@ class NavLauncherWindow(QMainWindow):
         self.map_combo.setMinimumWidth(260)
         self.map_combo.currentIndexChanged.connect(self._on_map_changed)
 
-        btn_refresh = QPushButton("刷新状态")
+        btn_refresh = AnimatedButton("刷新状态")
         btn_refresh.clicked.connect(self.refresh_hardware_status)
 
-        self.btn_estop = QPushButton("软件急停")
+        self.btn_estop = AnimatedButton("软件急停")
         self.btn_estop.setProperty("danger", True)
         self.btn_estop.clicked.connect(self.toggle_estop)
 
@@ -605,7 +723,7 @@ class NavLauncherWindow(QMainWindow):
         self.status_bar.setObjectName("statusBar")
         self.status_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
-        btn_stop_all = QPushButton("全部停止")
+        btn_stop_all = AnimatedButton("全部停止")
         btn_stop_all.setProperty("danger", True)
         btn_stop_all.clicked.connect(self.stop_all_services)
 
@@ -636,14 +754,14 @@ class NavLauncherWindow(QMainWindow):
 
         lbl_wp = QLabel("选择点位：")
         self.quick_wp_combo = QComboBox()
-        btn_go = QPushButton("前往该点位")
+        btn_go = AnimatedButton("前往该点位")
         btn_go.setProperty("primary", True)
         btn_go.clicked.connect(self.goto_quick_waypoint)
 
-        btn_loc = QPushButton("定位到此点")
+        btn_loc = AnimatedButton("定位到此点")
         btn_loc.clicked.connect(self.localize_quick_waypoint)
 
-        btn_last = QPushButton("恢复上次位置")
+        btn_last = AnimatedButton("恢复上次位置")
         btn_last.clicked.connect(self.restore_last_pose)
 
         g2.addWidget(lbl_wp, 0, 0)
@@ -681,20 +799,20 @@ class NavLauncherWindow(QMainWindow):
 
         row = QHBoxLayout()
         row.setSpacing(10)
-        btn_add = QPushButton("记录当前点位")
+        btn_add = AnimatedButton("记录当前点位")
         btn_add.setProperty("primary", True)
         btn_add.clicked.connect(self.record_waypoint)
 
-        btn_go = QPushButton("前往选中点")
+        btn_go = AnimatedButton("前往选中点")
         btn_go.clicked.connect(self.goto_selected_waypoint)
 
-        btn_loc = QPushButton("定位到选中点")
+        btn_loc = AnimatedButton("定位到选中点")
         btn_loc.clicked.connect(self.localize_to_selected_waypoint)
 
-        btn_topo = QPushButton("生成防穿墙拓扑图")
+        btn_topo = AnimatedButton("生成防穿墙拓扑图")
         btn_topo.clicked.connect(self.build_topology)
 
-        btn_del = QPushButton("删除点位")
+        btn_del = AnimatedButton("删除点位")
         btn_del.setProperty("danger", True)
         btn_del.clicked.connect(self.delete_selected_waypoint)
 
@@ -719,17 +837,17 @@ class NavLauncherWindow(QMainWindow):
         grp_room = QGroupBox("1  房间与数据包管理")
         r1 = QHBoxLayout(grp_room)
         r1.setSpacing(10)
-        btn_new = QPushButton("新建房间 / 地图")
+        btn_new = AnimatedButton("新建房间 / 地图")
         btn_new.setProperty("primary", True)
         btn_new.clicked.connect(self.create_new_map)
 
-        btn_export = QPushButton("导出当前房间 (.tar.gz)")
+        btn_export = AnimatedButton("导出当前房间 (.tar.gz)")
         btn_export.clicked.connect(self.export_current_map)
 
-        btn_import = QPushButton("导入房间包 (.tar.gz)")
+        btn_import = AnimatedButton("导入房间包 (.tar.gz)")
         btn_import.clicked.connect(self.import_map_archive)
 
-        btn_del = QPushButton("删除当前房间")
+        btn_del = AnimatedButton("删除当前房间")
         btn_del.setProperty("danger", True)
         btn_del.clicked.connect(self.delete_current_map)
 
@@ -746,7 +864,7 @@ class NavLauncherWindow(QMainWindow):
         r2.setSpacing(10)
         r2.addWidget(self._make_service_btn("livox_msg", "启动建图雷达", "建图雷达 运行中"))
         r2.addWidget(self._make_service_btn("fast_lio", "启动 FAST-LIO2 建图", "FAST-LIO2 运行中", primary=True))
-        btn_save_pcd = QPushButton("保存 3D 点云 (/map_save)")
+        btn_save_pcd = AnimatedButton("保存 3D 点云 (/map_save)")
         btn_save_pcd.clicked.connect(self.save_3d_map)
         r2.addWidget(btn_save_pcd)
         layout.addWidget(grp_3d)
@@ -755,11 +873,11 @@ class NavLauncherWindow(QMainWindow):
         grp_2d = QGroupBox("3  生成与修整二维导航地图")
         r3 = QHBoxLayout(grp_2d)
         r3.setSpacing(10)
-        btn_pcd2pgm = QPushButton("3D 点云转 2D 地图 (pcd2pgm)")
+        btn_pcd2pgm = AnimatedButton("3D 点云转 2D 地图 (pcd2pgm)")
         btn_pcd2pgm.setProperty("primary", True)
         btn_pcd2pgm.clicked.connect(self.convert_pcd_to_pgm)
 
-        btn_edit = QPushButton("打开 2D 地图修图工具 (去噪 / 画禁行区)")
+        btn_edit = AnimatedButton("打开 2D 地图修图工具 (去噪 / 画禁行区)")
         btn_edit.clicked.connect(self.open_map_editor)
 
         r3.addWidget(btn_pcd2pgm)
@@ -779,17 +897,17 @@ class NavLauncherWindow(QMainWindow):
         grp_hw = QGroupBox("硬件准备与外设")
         g1 = QHBoxLayout(grp_hw)
         g1.setSpacing(10)
-        btn_can = QPushButton("激活底盘 CAN (can0)")
+        btn_can = AnimatedButton("激活底盘 CAN (can0)")
         btn_can.setProperty("primary", True)
         btn_can.clicked.connect(self.bringup_can0)
 
-        btn_net = QPushButton("激活雷达网口 (enp2s0)")
+        btn_net = AnimatedButton("激活雷达网口 (enp2s0)")
         btn_net.clicked.connect(self.bringup_lidar_net)
 
-        btn_state = QPushButton("查看底盘状态")
+        btn_state = AnimatedButton("查看底盘状态")
         btn_state.clicked.connect(self.check_chassis_state)
 
-        btn_teleop = QPushButton("打开键盘遥控")
+        btn_teleop = AnimatedButton("打开键盘遥控")
         btn_teleop.clicked.connect(self.open_teleop_terminal)
 
         g1.addWidget(btn_can)
@@ -804,7 +922,7 @@ class NavLauncherWindow(QMainWindow):
         g2.addWidget(self._make_service_btn("bag_record", "录制调试包 (ros2 bag)", "正在录包 (点击停止)"))
         g2.addWidget(self._make_service_btn("tcp_bridge", "启动 TCP 桥接 (端口 12345)", "TCP 桥接 运行中"))
         g2.addStretch(1)
-        btn_clear = QPushButton("清空日志")
+        btn_clear = AnimatedButton("清空日志")
         btn_clear.clicked.connect(lambda: self.log_view.clear())
         g2.addWidget(btn_clear)
         layout.addWidget(grp_dbg)
@@ -1064,6 +1182,8 @@ class NavLauncherWindow(QMainWindow):
         btn, idle_text, run_text = self.service_buttons[key]
         btn.setText(run_text if is_running else idle_text)
         btn.setProperty("running", "true" if is_running else "false")
+        if hasattr(btn, "set_pulse"):
+            btn.set_pulse(is_running)
         btn.style().unpolish(btn)
         btn.style().polish(btn)
 
@@ -1332,6 +1452,8 @@ class NavLauncherWindow(QMainWindow):
         val = "true" if self.estop_active else "false"
         self.btn_estop.setText("解除急停" if self.estop_active else "软件急停")
         self.btn_estop.setProperty("estopActive", "true" if self.estop_active else "false")
+        if hasattr(self.btn_estop, "set_pulse"):
+            self.btn_estop.set_pulse(self.estop_active)
         self.btn_estop.style().unpolish(self.btn_estop)
         self.btn_estop.style().polish(self.btn_estop)
         cmd = f"{ROS_SETUP} && ros2 service call /cmd_vel_arbiter/set_estop std_srvs/srv/SetBool '{{data: {val}}}'"
