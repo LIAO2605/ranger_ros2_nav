@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-ROS 2 Humble 导航与建图一键控制台 (PyQt5)
-面向 AgileX Ranger Mini 3.0 + Livox Mid-360s 移动机器人平台
+Ranger 移动机器人作业控制台 (ROS 2 Humble / PyQt5)
+面向 AgileX Ranger Mini 3.0 + Livox Mid-360s
 """
 import json
 import math
@@ -16,7 +16,7 @@ import tarfile
 from datetime import datetime
 
 from PyQt5.QtCore import QProcess, QTimer, Qt
-from PyQt5.QtGui import QFont, QTextCursor
+from PyQt5.QtGui import QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
     QComboBox,
@@ -33,6 +33,7 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -54,519 +55,513 @@ PCD2PGM_SCRIPT = f"{WS_ROOT}/ros2_ws/scripts/pcd2pgm.py"
 TOPOLOGY_SCRIPT = f"{WS_ROOT}/ros2_ws/scripts/build_topology.py"
 MAP_EDITOR_SCRIPT = f"{WS_ROOT}/map_editor_ui.py"
 MAPS_DIR = os.path.expanduser("~/maps")
-MAP_YAML = os.path.join(MAPS_DIR, "map.yaml")
 
 
-DARK_STYLE = """
-QMainWindow, QWidget {
-    background-color: #181c24;
-    color: #e6edf3;
+LIGHT_STYLE = """
+QWidget {
+    background: #F5F7FA;
+    color: #182230;
     font-family: "Noto Sans CJK SC", "Microsoft YaHei", "Ubuntu", sans-serif;
+    font-size: 14px;
+}
+QLabel#pageTitle {
+    color: #101828;
+    font-size: 22px;
+    font-weight: 700;
+}
+QLabel#subTitle {
+    color: #667085;
+    font-size: 13px;
+}
+QLabel#chip {
+    background: #EEF2F7;
+    color: #475467;
+    border-radius: 12px;
+    padding: 5px 11px;
+    font-size: 13px;
+}
+QLabel#statusBar {
+    background: #EEF4FF;
+    color: #175CD3;
+    border-radius: 7px;
+    padding: 8px 12px;
     font-size: 13px;
 }
 QGroupBox {
-    border: 1px solid #2d3545;
-    border-radius: 8px;
-    margin-top: 12px;
-    padding: 12px 10px 10px 10px;
-    font-weight: bold;
-    color: #8ab4f8;
+    background: #FFFFFF;
+    border: 1px solid #E1E7EF;
+    border-radius: 10px;
+    margin-top: 14px;
+    padding: 16px 14px 14px;
+    font-weight: 600;
 }
 QGroupBox::title {
     subcontrol-origin: margin;
     left: 12px;
     padding: 0 6px;
+    color: #344054;
+}
+QGroupBox QLabel {
+    background: transparent;
 }
 QPushButton {
-    background-color: #263042;
-    color: #e6edf3;
-    border: 1px solid #3a475e;
-    border-radius: 6px;
-    padding: 8px 14px;
-    font-weight: 500;
+    min-height: 36px;
+    background: #FFFFFF;
+    color: #182230;
+    border: 1px solid #CDD5DF;
+    border-radius: 7px;
+    padding: 4px 14px;
 }
 QPushButton:hover {
-    background-color: #324058;
-    border-color: #58a6ff;
+    background: #F8FAFC;
+    border-color: #84A3CC;
 }
 QPushButton:pressed {
-    background-color: #1f2735;
+    background: #EAF0F8;
+}
+QPushButton[primary="true"] {
+    background: #1769E0;
+    color: #FFFFFF;
+    border-color: #1769E0;
+    font-weight: 600;
+}
+QPushButton[primary="true"]:hover {
+    background: #145BC2;
 }
 QPushButton[running="true"] {
-    background-color: #7c2d2d;
-    border-color: #f85149;
-    color: #ffffff;
+    background: #ECFDF3;
+    color: #067647;
+    border: 1px solid #75E0A7;
+    font-weight: 600;
 }
 QPushButton[running="true"]:hover {
-    background-color: #9b3535;
+    background: #DCFAE6;
 }
-QPushButton#dangerBtn {
-    background-color: #8b2635;
-    border-color: #f85149;
-    color: #ffffff;
-    font-weight: bold;
+QPushButton[danger="true"] {
+    background: #FFFFFF;
+    color: #B42318;
+    border: 1px solid #FDA29B;
+    font-weight: 600;
 }
-QPushButton#dangerBtn:hover {
-    background-color: #a82e40;
+QPushButton[danger="true"]:hover {
+    background: #FEF3F2;
+    border-color: #F04438;
 }
-QPushButton#accentBtn {
-    background-color: #1f5c3a;
-    border-color: #3fb950;
-    color: #ffffff;
-}
-QPushButton#accentBtn:hover {
-    background-color: #277349;
-}
-QPlainTextEdit {
-    background-color: #0d1117;
-    color: #c9d1d9;
-    border: 1px solid #2d3545;
-    border-radius: 6px;
-    font-family: "JetBrains Mono", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
-    font-size: 12px;
-}
-QLabel#statusPill {
-    background-color: #222936;
-    border: 1px solid #2d3545;
-    border-radius: 10px;
-    padding: 4px 10px;
-    font-size: 12px;
+QPushButton[estopActive="true"] {
+    background: #D92D20;
+    color: #FFFFFF;
+    border: 1px solid #D92D20;
+    font-weight: 700;
 }
 QComboBox {
-    background-color: #0d1117;
-    color: #e6edf3;
-    border: 1px solid #3a475e;
-    border-radius: 6px;
-    padding: 6px 10px;
-    font-size: 13px;
+    min-height: 34px;
+    background: #FFFFFF;
+    color: #182230;
+    border: 1px solid #CDD5DF;
+    border-radius: 7px;
+    padding: 2px 10px;
 }
 QComboBox QAbstractItemView {
-    background-color: #181c24;
-    color: #e6edf3;
-    selection-background-color: #263042;
+    background: #FFFFFF;
+    color: #182230;
+    selection-background-color: #EEF4FF;
+    selection-color: #175CD3;
 }
 QListWidget {
-    background-color: #0d1117;
-    color: #e6edf3;
-    border: 1px solid #2d3545;
-    border-radius: 6px;
+    background: #FFFFFF;
+    color: #182230;
+    border: 1px solid #E1E7EF;
+    border-radius: 8px;
     padding: 4px;
-    font-size: 12px;
 }
 QListWidget::item {
-    padding: 4px 6px;
-    border-radius: 4px;
+    padding: 7px 10px;
+    border-radius: 6px;
 }
 QListWidget::item:selected {
-    background-color: #263042;
-    color: #ffffff;
+    background: #EEF4FF;
+    color: #175CD3;
+    font-weight: 600;
 }
-QTabWidget::pane {
-    border: 1px solid #2d3545;
-    border-radius: 6px;
-    background-color: #181c24;
+QPlainTextEdit {
+    background: #F8FAFC;
+    color: #344054;
+    border: 1px solid #E1E7EF;
+    border-radius: 8px;
+    font-family: "JetBrains Mono", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+    font-size: 12px;
     padding: 6px;
 }
+QTabWidget::pane {
+    border: 0;
+}
 QTabBar::tab {
-    background-color: #222936;
-    color: #8b949e;
-    border: 1px solid #2d3545;
-    border-bottom: none;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
-    padding: 7px 14px;
-    margin-right: 3px;
-    font-weight: bold;
+    background: transparent;
+    color: #667085;
+    padding: 10px 22px;
+    font-size: 14px;
 }
 QTabBar::tab:selected {
-    background-color: #263042;
-    color: #8ab4f8;
-    border-color: #58a6ff;
+    color: #175CD3;
+    font-weight: 600;
+    border-bottom: 2px solid #175CD3;
 }
 QTabBar::tab:hover {
-    color: #e6edf3;
+    color: #101828;
 }
 """
-
-
-class ServiceRow(QWidget):
-    """单个可启停 ROS 2 服务的行控件"""
-
-    def __init__(self, key: str, title: str, desc: str, command: str, on_toggle):
-        super().__init__()
-        self.key = key
-        self.title = title
-        self.command = command
-        self.running = False
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(10)
-
-        self.dot = QLabel("●")
-        self.dot.setFixedWidth(18)
-        self.dot.setAlignment(Qt.AlignCenter)
-        self.dot.setStyleSheet("color: #6e7681; font-size: 15px;")
-
-        text_box = QVBoxLayout()
-        text_box.setSpacing(1)
-        lbl_title = QLabel(title)
-        lbl_title.setStyleSheet("font-weight: bold; font-size: 13px; color: #f0f6fc;")
-        lbl_desc = QLabel(desc)
-        lbl_desc.setStyleSheet("font-size: 11px; color: #8b949e;")
-        text_box.addWidget(lbl_title)
-        text_box.addWidget(lbl_desc)
-
-        self.btn = QPushButton("启动")
-        self.btn.setFixedWidth(92)
-        self.btn.clicked.connect(lambda: on_toggle(self.key))
-
-        layout.addWidget(self.dot)
-        layout.addLayout(text_box, 1)
-        layout.addWidget(self.btn)
-
-    def set_running(self, is_running: bool):
-        self.running = is_running
-        if is_running:
-            self.dot.setStyleSheet("color: #3fb950; font-size: 15px;")
-            self.btn.setText("停止")
-            self.btn.setProperty("running", "true")
-        else:
-            self.dot.setStyleSheet("color: #6e7681; font-size: 15px;")
-            self.btn.setText("启动")
-            self.btn.setProperty("running", "false")
-        self.btn.style().unpolish(self.btn)
-        self.btn.style().polish(self.btn)
 
 
 class NavLauncherWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("ROS 2 导航与建图一键控制台 (Mid-360s + Ranger Mini 3.0)")
-        self.resize(980, 740)
+        self.setWindowTitle("移动机器人作业控制台")
+        self.resize(960, 680)
 
         self.processes: dict[str, QProcess] = {}
-        self.service_rows: dict[str, ServiceRow] = {}
+        self.service_buttons: dict[str, tuple[QPushButton, str, str]] = {}
         self.oneshot_procs: list[QProcess] = []
+        self._battery_proc: QProcess | None = None
+        self.estop_active = False
 
+        self._init_service_specs()
         self._build_ui()
+        self._refresh_map_list()
+        self._refresh_waypoint_list()
         self._start_status_timer()
+
+    def _init_service_specs(self):
+        livox_cfg = f"{WS_ROOT}/ros2_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID360s_config.json"
+        self.service_cmds: dict[str, str] = {
+            "livox_nav": (
+                f"{ROS_SETUP} && exec ros2 run livox_ros_driver2 livox_ros_driver2_node "
+                f"--ros-args -p xfer_format:=0 -p multi_topic:=0 -p data_src:=0 "
+                f"-p publish_freq:=10.0 -p output_data_type:=0 -p frame_id:=livox_frame "
+                f"-p user_config_path:={livox_cfg}"
+            ),
+            "livox_msg": f"{ROS_SETUP} && exec ros2 launch livox_ros_driver2 msg_MID360s_launch.py",
+            "ranger_base": f"{ROS_SETUP} && exec ros2 launch ranger_bringup ranger_mini_v3.launch.py publish_odom_tf:=true",
+            "arbiter": f"{ROS_SETUP} && exec ros2 run ranger_nav2 cmd_vel_arbiter.py",
+            "fast_lio": f"{ROS_SETUP} && exec ros2 launch fast_lio mapping.launch.py config_file:=mid360.yaml",
+            "nav2": "",
+            "pose_saver": "",
+            "path_record": "",
+            "path_play": "",
+            "path_play_rev": "",
+            "bag_record": "",
+            "tcp_bridge": "",
+        }
+
+    def _make_chip(self, text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setObjectName("chip")
+        lbl.setAlignment(Qt.AlignCenter)
+        return lbl
+
+    def _make_service_btn(self, key: str, idle_text: str, run_text: str, primary: bool = False) -> QPushButton:
+        btn = QPushButton(idle_text)
+        if primary:
+            btn.setProperty("primary", True)
+        btn.clicked.connect(lambda: self.toggle_service(key))
+        self.service_buttons[key] = (btn, idle_text, run_text)
+        return btn
 
     def _build_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(14, 12, 14, 12)
+        root.setContentsMargins(24, 16, 24, 14)
         root.setSpacing(10)
 
-        # 顶部状态栏
-        top_bar = QHBoxLayout()
-        self.lbl_lidar = QLabel("雷达 192.168.1.162: 检测中...")
-        self.lbl_lidar.setObjectName("statusPill")
-        self.lbl_can = QLabel("底盘 can0: 检测中...")
-        self.lbl_can.setObjectName("statusPill")
-        self.lbl_map = QLabel("2D 地图: 检测中...")
-        self.lbl_map.setObjectName("statusPill")
-        self.lbl_battery = QLabel("● 电量: --")
-        self.lbl_battery.setObjectName("statusPill")
-        self._battery_proc: QProcess | None = None
+        # 顶部标题栏 + 状态胶囊
+        header = QHBoxLayout()
+        heading = QVBoxLayout()
+        heading.setSpacing(2)
+        title = QLabel("移动机器人作业控制台")
+        title.setObjectName("pageTitle")
+        subtitle = QLabel("Ranger Mini 3.0 · Mid-360s · ROS 2 Humble")
+        subtitle.setObjectName("subTitle")
+        heading.addWidget(title)
+        heading.addWidget(subtitle)
+        header.addLayout(heading)
+        header.addStretch(1)
 
-        self.estop_active = False
+        self.lbl_lidar = self._make_chip("雷达 检测中")
+        self.lbl_can = self._make_chip("CAN 检测中")
+        self.lbl_battery = self._make_chip("电量 --")
+        self.lbl_map = self._make_chip("地图 --")
+
+        header.addWidget(self.lbl_lidar)
+        header.addWidget(self.lbl_can)
+        header.addWidget(self.lbl_battery)
+        header.addWidget(self.lbl_map)
+        root.addLayout(header)
+
+        divider = QFrame()
+        divider.setFrameShape(QFrame.HLine)
+        divider.setStyleSheet("color: #E1E7EF;")
+        root.addWidget(divider)
+
+        # 房间切换条（全局可见，随时知道当前在哪个房间）
+        room_bar = QHBoxLayout()
+        room_bar.setSpacing(10)
+        lbl_room = QLabel("当前房间 / 地图：")
+        lbl_room.setStyleSheet("font-weight: 600; color: #344054;")
+        self.map_combo = QComboBox()
+        self.map_combo.setMinimumWidth(260)
+        self.map_combo.currentIndexChanged.connect(self._on_map_changed)
 
         btn_refresh = QPushButton("刷新状态")
         btn_refresh.clicked.connect(self.refresh_hardware_status)
 
-        self.btn_estop = QPushButton("软件急停 (E-Stop)")
-        self.btn_estop.setObjectName("dangerBtn")
+        self.btn_estop = QPushButton("软件急停")
+        self.btn_estop.setProperty("danger", True)
         self.btn_estop.clicked.connect(self.toggle_estop)
 
+        room_bar.addWidget(lbl_room)
+        room_bar.addWidget(self.map_combo)
+        room_bar.addStretch(1)
+        room_bar.addWidget(btn_refresh)
+        room_bar.addWidget(self.btn_estop)
+        root.addLayout(room_bar)
+
+        # 主功能标签页（按作业流程分页）
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_nav_page(), "导航作业")
+        self.tabs.addTab(self._build_points_page(), "点位管理")
+        self.tabs.addTab(self._build_mapping_page(), "地图构建")
+        self.tabs.addTab(self._build_tools_page(), "设备与调试")
+        root.addWidget(self.tabs, 1)
+
+        # 底部状态条 + 全部停止
+        footer = QHBoxLayout()
+        footer.setSpacing(10)
+        self.status_bar = QLabel("系统就绪。请先确认雷达与底盘连接，再启动导航或建图。")
+        self.status_bar.setObjectName("statusBar")
+        self.status_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
         btn_stop_all = QPushButton("全部停止")
-        btn_stop_all.setObjectName("dangerBtn")
+        btn_stop_all.setProperty("danger", True)
         btn_stop_all.clicked.connect(self.stop_all_services)
 
-        top_bar.addWidget(self.lbl_lidar)
-        top_bar.addWidget(self.lbl_can)
-        top_bar.addWidget(self.lbl_map)
-        top_bar.addWidget(self.lbl_battery)
-        top_bar.addStretch(1)
-        top_bar.addWidget(btn_refresh)
-        top_bar.addWidget(self.btn_estop)
-        top_bar.addWidget(btn_stop_all)
-        root.addLayout(top_bar)
+        footer.addWidget(self.status_bar, 1)
+        footer.addWidget(btn_stop_all)
+        root.addLayout(footer)
 
-        # 中间主区域（左：服务启停；右：硬件准备 + 工具）
-        mid = QHBoxLayout()
-        mid.setSpacing(12)
+    def _build_nav_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.setSpacing(12)
 
-        # 左侧：按功能分类的常驻 ROS 2 服务标签页
-        grp_services = QGroupBox("核心模块（按功能分类，点击启动 / 停止）")
-        svc_outer = QVBoxLayout(grp_services)
-        svc_outer.setSpacing(6)
+        # 1. 作业准备
+        grp_prep = QGroupBox("1  作业准备")
+        g1 = QGridLayout(grp_prep)
+        g1.setSpacing(10)
+        g1.addWidget(self._make_service_btn("livox_nav", "启动导航雷达", "导航雷达 运行中"), 0, 0)
+        g1.addWidget(self._make_service_btn("ranger_base", "启动底盘驱动", "底盘驱动 运行中"), 0, 1)
+        g1.addWidget(self._make_service_btn("arbiter", "启动安全仲裁", "安全仲裁 运行中"), 0, 2)
+        g1.addWidget(self._make_service_btn("nav2", "启动 Nav2 + RViz2", "Nav2 运行中 (点击停止)", primary=True), 0, 3)
+        layout.addWidget(grp_prep)
 
-        livox_cfg = f"{WS_ROOT}/ros2_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID360s_config.json"
-        categorized_services = [
-            (
-                "基础硬件",
-                [
-                    (
-                        "livox_nav",
-                        "Livox 雷达驱动 (Nav2 导航用)",
-                        "发布 PointCloud2 (/livox/lidar)，供 Nav2 避障与定位使用",
-                        (
-                            f"{ROS_SETUP} && exec ros2 run livox_ros_driver2 livox_ros_driver2_node "
-                            f"--ros-args -p xfer_format:=0 -p multi_topic:=0 -p data_src:=0 "
-                            f"-p publish_freq:=10.0 -p output_data_type:=0 -p frame_id:=livox_frame "
-                            f"-p user_config_path:={livox_cfg}"
-                        ),
-                    ),
-                    (
-                        "livox_msg",
-                        "Livox 雷达驱动 (建图用)",
-                        "发布 CustomMsg，供 FAST-LIO2 3D 建图使用",
-                        f"{ROS_SETUP} && exec ros2 launch livox_ros_driver2 msg_MID360s_launch.py",
-                    ),
-                    (
-                        "ranger_base",
-                        "Ranger Mini 3.0 底盘驱动",
-                        "连接 can0，发布 /odom 与 odom->base_link TF，订阅 /cmd_vel",
-                        f"{ROS_SETUP} && exec ros2 launch ranger_bringup ranger_mini_v3.launch.py publish_odom_tf:=true",
-                    ),
-                    (
-                        "arbiter",
-                        "速度安全仲裁 (cmd_vel_arbiter)",
-                        "优先级 safety > teleop > nav，超时自动归零并支持软件急停",
-                        f"{ROS_SETUP} && exec ros2 run ranger_nav2 cmd_vel_arbiter.py",
-                    ),
-                ],
-            ),
-            (
-                "建图与导航",
-                [
-                    (
-                        "fast_lio",
-                        "FAST-LIO2 3D 建图 + RViz2",
-                        "实时 3D SLAM 建图（需先启动「Livox 雷达驱动 (建图用)」）",
-                        f"{ROS_SETUP} && exec ros2 launch fast_lio mapping.launch.py config_file:=mid360.yaml",
-                    ),
-                    (
-                        "nav2",
-                        "Nav2 自主导航 + RViz2",
-                        f"加载当前房间 2D 地图并打开 RViz2 导航界面（需先启底盘 + Nav2 雷达）",
-                        f"{ROS_SETUP} && exec ros2 launch ranger_nav2 nav2_bringup.launch.py map:={MAP_YAML} cloud_topic:=/livox/lidar use_rviz:=true",
-                    ),
-                    (
-                        "pose_saver",
-                        "自动记录位姿 (pose_saver)",
-                        "每 3 秒自动保存 /amcl_pose 到当前房间，便于下次一键恢复位置",
-                        f"{ROS_SETUP} && exec ros2 run ranger_nav2 pose_saver.py",
-                    ),
-                ],
-            ),
-            (
-                "自定义轨迹",
-                [
-                    (
-                        "path_record",
-                        "轨迹录制 (自动每 0.3m 记点)",
-                        "启动后遥控车走一遍，点击停止自动保存到当前房间目录",
-                        f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_recorder.py --output {MAPS_DIR}/recorded_path.json",
-                    ),
-                    (
-                        "path_play",
-                        "轨迹回放 (沿录制轨迹巡航)",
-                        "让 Nav2 平滑重走刚录制的轨迹（自带实时激光避障，随时可点停止）",
-                        f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {MAPS_DIR}/recorded_path.json",
-                    ),
-                    (
-                        "path_play_rev",
-                        "轨迹反向回放 (原路返回)",
-                        "沿录制轨迹倒序返回起点（自带实时激光避障）",
-                        f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {MAPS_DIR}/recorded_path.json --reverse",
-                    ),
-                ],
-            ),
-            (
-                "调试与接口",
-                [
-                    (
-                        "bag_record",
-                        "录制调试包 (ros2 bag)",
-                        "一键录下 /scan /odom /tf /cmd_vel /amcl_pose 到 ~/maps/bags/ 便于排错",
-                        f"{ROS_SETUP} && exec ros2 bag record /scan /odom /tf /tf_static /cmd_vel /cmd_vel_nav /amcl_pose /system_state",
-                    ),
-                    (
-                        "tcp_bridge",
-                        "TCP 桥接与拓扑导航 (端口 12345)",
-                        "提供 TCP JSON 接口 (0.5s 心跳 + 拓扑最短路 + 相对微调)",
-                        f"{ROS_SETUP} && exec ros2 run ranger_nav2 mobile_base_nav2_bridge.py",
-                    ),
-                ],
-            ),
-        ]
+        # 2. 定位与快捷目标
+        grp_quick = QGroupBox("2  快速定位与目标下发")
+        g2 = QGridLayout(grp_quick)
+        g2.setSpacing(10)
 
-        self.service_tabs = QTabWidget()
-        for tab_name, items in categorized_services:
-            tab_page = QWidget()
-            tab_layout = QVBoxLayout(tab_page)
-            tab_layout.setContentsMargins(6, 8, 6, 8)
-            tab_layout.setSpacing(8)
-            for key, title, desc, cmd in items:
-                row = ServiceRow(key, title, desc, cmd, self.toggle_service)
-                self.service_rows[key] = row
-                tab_layout.addWidget(row)
-            tab_layout.addStretch(1)
-            self.service_tabs.addTab(tab_page, tab_name)
+        lbl_wp = QLabel("选择点位：")
+        self.quick_wp_combo = QComboBox()
+        btn_go = QPushButton("前往该点位")
+        btn_go.setProperty("primary", True)
+        btn_go.clicked.connect(self.goto_quick_waypoint)
 
-        svc_outer.addWidget(self.service_tabs)
-        mid.addWidget(grp_services, 3)
+        btn_loc = QPushButton("定位到此点")
+        btn_loc.clicked.connect(self.localize_quick_waypoint)
 
-        # 右侧：多房间地图管理 + 硬件初始化 + 快捷工具
-        right_col = QVBoxLayout()
-        right_col.setSpacing(10)
+        btn_last = QPushButton("恢复上次位置")
+        btn_last.clicked.connect(self.restore_last_pose)
 
-        grp_maps = QGroupBox("多房间 / 地图切换（不同房间独立保存）")
-        maps_grid = QGridLayout(grp_maps)
-        maps_grid.setSpacing(8)
+        g2.addWidget(lbl_wp, 0, 0)
+        g2.addWidget(self.quick_wp_combo, 0, 1, 1, 2)
+        g2.addWidget(btn_go, 0, 3)
+        g2.addWidget(btn_loc, 1, 0)
+        g2.addWidget(btn_last, 1, 1)
+        g2.addWidget(self._make_service_btn("pose_saver", "开启自动记录位姿", "自动记录位姿 运行中"), 1, 2, 1, 2)
+        layout.addWidget(grp_quick)
 
-        self.map_combo = QComboBox()
-        self.map_combo.currentIndexChanged.connect(self._on_map_changed)
+        # 3. 自定义轨迹
+        grp_path = QGroupBox("3  自定义轨迹录制与回放")
+        g3 = QHBoxLayout(grp_path)
+        g3.setSpacing(10)
+        g3.addWidget(self._make_service_btn("path_record", "开始录制轨迹", "正在录制轨迹 (点击保存)"))
+        g3.addWidget(self._make_service_btn("path_play", "沿录制轨迹回放", "正在回放轨迹 (点击停止)", primary=True))
+        g3.addWidget(self._make_service_btn("path_play_rev", "反向回放 (原路返回)", "正在反向回放 (点击停止)"))
+        layout.addWidget(grp_path)
 
-        btn_new_map = QPushButton("新建地图/房间")
-        btn_new_map.setObjectName("accentBtn")
-        btn_new_map.clicked.connect(self.create_new_map)
+        layout.addStretch(1)
+        return page
 
-        btn_del_map = QPushButton("删除当前")
-        btn_del_map.clicked.connect(self.delete_current_map)
+    def _build_points_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.setSpacing(12)
 
-        btn_export_map = QPushButton("导出房间包 (.tar.gz)")
-        btn_export_map.clicked.connect(self.export_current_map)
+        grp = QGroupBox("当前房间点位列表")
+        v = QVBoxLayout(grp)
+        v.setSpacing(10)
 
-        btn_import_map = QPushButton("导入房间包 (.tar.gz)")
-        btn_import_map.clicked.connect(self.import_map_archive)
+        self.wp_list = QListWidget()
+        v.addWidget(self.wp_list, 1)
 
-        maps_grid.addWidget(self.map_combo, 0, 0, 1, 2)
-        maps_grid.addWidget(btn_new_map, 1, 0)
-        maps_grid.addWidget(btn_del_map, 1, 1)
-        maps_grid.addWidget(btn_export_map, 2, 0)
-        maps_grid.addWidget(btn_import_map, 2, 1)
-        right_col.addWidget(grp_maps)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        btn_add = QPushButton("记录当前点位")
+        btn_add.setProperty("primary", True)
+        btn_add.clicked.connect(self.record_waypoint)
 
-        grp_hw = QGroupBox("硬件准备（开机后按需点一次）")
-        hw_grid = QGridLayout(grp_hw)
-        hw_grid.setSpacing(8)
+        btn_go = QPushButton("前往选中点")
+        btn_go.clicked.connect(self.goto_selected_waypoint)
 
-        btn_can = QPushButton("激活底盘 CAN (can0 500k)")
-        btn_can.setObjectName("accentBtn")
+        btn_loc = QPushButton("定位到选中点")
+        btn_loc.clicked.connect(self.localize_to_selected_waypoint)
+
+        btn_topo = QPushButton("生成防穿墙拓扑图")
+        btn_topo.clicked.connect(self.build_topology)
+
+        btn_del = QPushButton("删除点位")
+        btn_del.setProperty("danger", True)
+        btn_del.clicked.connect(self.delete_selected_waypoint)
+
+        row.addWidget(btn_add)
+        row.addWidget(btn_go)
+        row.addWidget(btn_loc)
+        row.addWidget(btn_topo)
+        row.addStretch(1)
+        row.addWidget(btn_del)
+        v.addLayout(row)
+
+        layout.addWidget(grp, 1)
+        return page
+
+    def _build_mapping_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.setSpacing(12)
+
+        # 1. 多房间管理
+        grp_room = QGroupBox("1  房间与数据包管理")
+        r1 = QHBoxLayout(grp_room)
+        r1.setSpacing(10)
+        btn_new = QPushButton("新建房间 / 地图")
+        btn_new.setProperty("primary", True)
+        btn_new.clicked.connect(self.create_new_map)
+
+        btn_export = QPushButton("导出当前房间 (.tar.gz)")
+        btn_export.clicked.connect(self.export_current_map)
+
+        btn_import = QPushButton("导入房间包 (.tar.gz)")
+        btn_import.clicked.connect(self.import_map_archive)
+
+        btn_del = QPushButton("删除当前房间")
+        btn_del.setProperty("danger", True)
+        btn_del.clicked.connect(self.delete_current_map)
+
+        r1.addWidget(btn_new)
+        r1.addWidget(btn_export)
+        r1.addWidget(btn_import)
+        r1.addStretch(1)
+        r1.addWidget(btn_del)
+        layout.addWidget(grp_room)
+
+        # 2. 三维建图
+        grp_3d = QGroupBox("2  构建三维点云地图 (FAST-LIO2)")
+        r2 = QHBoxLayout(grp_3d)
+        r2.setSpacing(10)
+        r2.addWidget(self._make_service_btn("livox_msg", "启动建图雷达", "建图雷达 运行中"))
+        r2.addWidget(self._make_service_btn("fast_lio", "启动 FAST-LIO2 建图", "FAST-LIO2 运行中", primary=True))
+        btn_save_pcd = QPushButton("保存 3D 点云 (/map_save)")
+        btn_save_pcd.clicked.connect(self.save_3d_map)
+        r2.addWidget(btn_save_pcd)
+        layout.addWidget(grp_3d)
+
+        # 3. 生成与编辑二维地图
+        grp_2d = QGroupBox("3  生成与修整二维导航地图")
+        r3 = QHBoxLayout(grp_2d)
+        r3.setSpacing(10)
+        btn_pcd2pgm = QPushButton("3D 点云转 2D 地图 (pcd2pgm)")
+        btn_pcd2pgm.setProperty("primary", True)
+        btn_pcd2pgm.clicked.connect(self.convert_pcd_to_pgm)
+
+        btn_edit = QPushButton("打开 2D 地图修图工具 (去噪 / 画禁行区)")
+        btn_edit.clicked.connect(self.open_map_editor)
+
+        r3.addWidget(btn_pcd2pgm)
+        r3.addWidget(btn_edit)
+        r3.addStretch(1)
+        layout.addWidget(grp_2d)
+
+        layout.addStretch(1)
+        return page
+
+    def _build_tools_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.setSpacing(12)
+
+        grp_hw = QGroupBox("硬件准备与外设")
+        g1 = QHBoxLayout(grp_hw)
+        g1.setSpacing(10)
+        btn_can = QPushButton("激活底盘 CAN (can0)")
+        btn_can.setProperty("primary", True)
         btn_can.clicked.connect(self.bringup_can0)
 
         btn_net = QPushButton("激活雷达网口 (enp2s0)")
         btn_net.clicked.connect(self.bringup_lidar_net)
 
-        btn_sys_state = QPushButton("查看底盘状态 (/system_state)")
-        btn_sys_state.clicked.connect(self.check_chassis_state)
+        btn_state = QPushButton("查看底盘状态")
+        btn_state.clicked.connect(self.check_chassis_state)
 
-        hw_grid.addWidget(btn_can, 0, 0)
-        hw_grid.addWidget(btn_net, 1, 0)
-        hw_grid.addWidget(btn_sys_state, 2, 0)
-        right_col.addWidget(grp_hw)
-
-        grp_tools = QGroupBox("建图与调试工具")
-        tools_grid = QGridLayout(grp_tools)
-        tools_grid.setSpacing(8)
-
-        btn_save_pcd = QPushButton("1. 保存 3D 点云地图 (/map_save)")
-        btn_save_pcd.clicked.connect(self.save_3d_map)
-
-        btn_pcd2pgm = QPushButton("2. 转换为 Nav2 2D 地图 (pcd2pgm)")
-        btn_pcd2pgm.clicked.connect(self.convert_pcd_to_pgm)
-
-        btn_edit_map = QPushButton("2.5 2D 地图一键修图 (去噪/画禁行区)")
-        btn_edit_map.clicked.connect(self.open_map_editor)
-
-        btn_build_topo = QPushButton("生成防穿墙拓扑图 (topology.yaml)")
-        btn_build_topo.clicked.connect(self.build_topology)
-
-        btn_teleop = QPushButton("打开键盘遥控终端 (teleop)")
+        btn_teleop = QPushButton("打开键盘遥控")
         btn_teleop.clicked.connect(self.open_teleop_terminal)
 
-        tools_grid.addWidget(btn_save_pcd, 0, 0)
-        tools_grid.addWidget(btn_pcd2pgm, 1, 0)
-        tools_grid.addWidget(btn_edit_map, 2, 0)
-        tools_grid.addWidget(btn_build_topo, 3, 0)
-        tools_grid.addWidget(btn_teleop, 4, 0)
-        right_col.addWidget(grp_tools)
+        g1.addWidget(btn_can)
+        g1.addWidget(btn_net)
+        g1.addWidget(btn_state)
+        g1.addWidget(btn_teleop)
+        layout.addWidget(grp_hw)
 
-        # 点位可视化列表（一键前往 / 定位到此点 / 录点 / 删除）
-        grp_wp = QGroupBox("当前房间点位列表")
-        wp_layout = QVBoxLayout(grp_wp)
-        wp_layout.setSpacing(6)
+        grp_dbg = QGroupBox("调试录包与外部接口")
+        g2 = QHBoxLayout(grp_dbg)
+        g2.setSpacing(10)
+        g2.addWidget(self._make_service_btn("bag_record", "录制调试包 (ros2 bag)", "正在录包 (点击停止)"))
+        g2.addWidget(self._make_service_btn("tcp_bridge", "启动 TCP 桥接 (端口 12345)", "TCP 桥接 运行中"))
+        g2.addStretch(1)
+        btn_clear = QPushButton("清空日志")
+        btn_clear.clicked.connect(lambda: self.log_view.clear())
+        g2.addWidget(btn_clear)
+        layout.addWidget(grp_dbg)
 
-        self.wp_list = QListWidget()
-        self.wp_list.setMinimumHeight(110)
-        self.wp_list.setMaximumHeight(160)
-        wp_layout.addWidget(self.wp_list)
-
-        wp_btns = QGridLayout()
-        wp_btns.setSpacing(6)
-
-        btn_wp_add = QPushButton("录当前点(起名)")
-        btn_wp_add.setObjectName("accentBtn")
-        btn_wp_add.clicked.connect(self.record_waypoint)
-
-        btn_wp_go = QPushButton("一键前往")
-        btn_wp_go.clicked.connect(self.goto_selected_waypoint)
-
-        btn_wp_init = QPushButton("定位到此点")
-        btn_wp_init.clicked.connect(self.localize_to_selected_waypoint)
-
-        btn_wp_del = QPushButton("删除点位")
-        btn_wp_del.clicked.connect(self.delete_selected_waypoint)
-
-        btn_wp_last = QPushButton("恢复上次位置 (last_pose)")
-        btn_wp_last.clicked.connect(self.restore_last_pose)
-
-        wp_btns.addWidget(btn_wp_add, 0, 0)
-        wp_btns.addWidget(btn_wp_go, 0, 1)
-        wp_btns.addWidget(btn_wp_init, 1, 0)
-        wp_btns.addWidget(btn_wp_del, 1, 1)
-        wp_btns.addWidget(btn_wp_last, 2, 0, 1, 2)
-        wp_layout.addLayout(wp_btns)
-        right_col.addWidget(grp_wp)
-
-        right_col.addStretch(1)
-        mid.addLayout(right_col, 2)
-        root.addLayout(mid)
-
-        # 底部日志区
         grp_log = QGroupBox("运行日志")
-        log_layout = QVBoxLayout(grp_log)
+        lv = QVBoxLayout(grp_log)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(1500)
-        log_layout.addWidget(self.log_view)
+        lv.addWidget(self.log_view)
+        layout.addWidget(grp_log, 1)
 
-        log_bar = QHBoxLayout()
-        log_bar.addStretch(1)
-        btn_clear = QPushButton("清空日志")
-        btn_clear.clicked.connect(self.log_view.clear)
-        log_bar.addWidget(btn_clear)
-        log_layout.addLayout(log_bar)
+        return page
 
-        root.addWidget(grp_log, 1)
-
-        self._refresh_map_list()
-        self._refresh_waypoint_list()
-        self.append_log("系统", "控制台已就绪。点击按钮即可启动或停止对应模块。")
-
+    # ---------- 地图 / 房间管理 ----------
     def current_map_name(self) -> str:
         name = self.map_combo.currentData()
         return name if name else "default"
 
     def current_map_dir(self) -> str:
         name = self.current_map_name()
-        if name == "default":
-            return MAPS_DIR
-        return os.path.join(MAPS_DIR, name)
+        return MAPS_DIR if name == "default" else os.path.join(MAPS_DIR, name)
 
     def current_map_yaml(self) -> str:
         return os.path.join(self.current_map_dir(), "map.yaml")
@@ -592,21 +587,19 @@ class NavLauncherWindow(QMainWindow):
 
         entries: list[tuple[str, str]] = []
         if os.path.exists(os.path.join(MAPS_DIR, "map.yaml")):
-            entries.append(("default (默认根目录)  [✓ 2D就绪]", "default"))
+            entries.append(("default (默认地图) · 已就绪", "default"))
 
         for item in sorted(os.listdir(MAPS_DIR)):
-            if item == "current":
+            if item in ("current", "bags"):
                 continue
             full = os.path.join(MAPS_DIR, item)
             if os.path.isdir(full):
-                has_2d = os.path.exists(os.path.join(full, "map.yaml"))
-                tag = "✓ 2D就绪" if has_2d else "待建图/待转2D"
-                entries.append((f"{item}  [{tag}]", item))
+                tag = "已就绪" if os.path.exists(os.path.join(full, "map.yaml")) else "未转2D"
+                entries.append((f"{item} · {tag}", item))
 
         if not entries:
-            default_room = os.path.join(MAPS_DIR, "room_1")
-            os.makedirs(default_room, exist_ok=True)
-            entries.append(("room_1  [待建图/待转2D]", "room_1"))
+            os.makedirs(os.path.join(MAPS_DIR, "room_1"), exist_ok=True)
+            entries.append(("room_1 · 未转2D", "room_1"))
 
         for label, key in entries:
             self.map_combo.addItem(label, key)
@@ -620,25 +613,21 @@ class NavLauncherWindow(QMainWindow):
         self._update_active_symlink()
         self.refresh_hardware_status()
         self._refresh_waypoint_list()
-        self.append_log("地图切换", f"当前房间/地图已切换为: [{self.current_map_name()}] ({self.current_map_dir()})")
+        self.append_log("地图", f"已切换至房间 [{self.current_map_name()}]")
 
     def create_new_map(self):
-        raw, ok = QInputDialog.getText(
-            self,
-            "新建地图 / 房间",
-            "请输入新房间/地图名称（建议英文、数字或下划线，如 room_A、lab_101）：",
-        )
+        raw, ok = QInputDialog.getText(self, "新建房间 / 地图", "请输入房间或地图名称（如 实验室1、room_A）：")
         if not ok or not raw.strip():
             return
         name = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", raw.strip())
-        if not name or name in ("default", "current"):
-            QMessageBox.warning(self, "名称无效", "请使用其它地图名称（不能为 default 或 current）。")
+        if not name or name in ("default", "current", "bags"):
+            QMessageBox.warning(self, "名称无效", "请使用其它房间名称。")
             return
-        new_dir = os.path.join(MAPS_DIR, name)
-        os.makedirs(new_dir, exist_ok=True)
+        os.makedirs(os.path.join(MAPS_DIR, name), exist_ok=True)
         self._refresh_map_list(select_name=name)
+        self._refresh_waypoint_list()
         self.refresh_hardware_status()
-        self.append_log("地图管理", f"已创建并切换到新地图目录: {new_dir}")
+        self.append_log("地图", f"已新建并切换到房间 [{name}]")
 
     def delete_current_map(self):
         name = self.current_map_name()
@@ -646,25 +635,90 @@ class NavLauncherWindow(QMainWindow):
             QMessageBox.information(self, "提示", "默认根目录地图不可直接删除。")
             return
         reply = QMessageBox.question(
-            self,
-            "确认删除地图",
-            f"确定要删除房间/地图「{name}」及其点位、轨迹文件吗？\n目录：{self.current_map_dir()}",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
+            self, "确认删除", f"确定要删除房间「{name}」及其全部地图与点位文件吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
             return
         shutil.rmtree(self.current_map_dir(), ignore_errors=True)
         self._refresh_map_list()
+        self._refresh_waypoint_list()
         self.refresh_hardware_status()
-        self.append_log("地图管理", f"已删除地图: {name}")
+        self.append_log("地图", f"已删除房间 [{name}]")
 
+    def export_current_map(self):
+        name = self.current_map_name()
+        src_dir = self.current_map_dir()
+        default_out = os.path.expanduser(f"~/{name}_map_backup.tar.gz")
+        out_path, _ = QFileDialog.getSaveFileName(self, "导出当前房间数据包", default_out, "Tar.gz (*.tar.gz)")
+        if not out_path:
+            return
+        if not out_path.endswith(".tar.gz"):
+            out_path += ".tar.gz"
+        try:
+            with tarfile.open(out_path, "w:gz") as tar:
+                for fn in os.listdir(src_dir):
+                    full = os.path.join(src_dir, fn)
+                    if os.path.isfile(full):
+                        tar.add(full, arcname=os.path.join(name, fn))
+            self.append_log("导出", f"已导出房间 [{name}] -> {out_path}")
+            QMessageBox.information(self, "导出成功", f"已导出到：\n{out_path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+
+    def import_map_archive(self):
+        in_path, _ = QFileDialog.getOpenFileName(self, "导入房间数据包", os.path.expanduser("~"), "Tar.gz (*.tar.gz)")
+        if not in_path:
+            return
+        try:
+            with tarfile.open(in_path, "r:gz") as tar:
+                members = [m for m in tar.getmembers() if m.isfile() and ".." not in m.name and not m.name.startswith("/")]
+                if not members:
+                    raise ValueError("压缩包为空")
+                top_dirs = {m.name.split("/")[0] for m in members if "/" in m.name}
+                suggested = next(iter(top_dirs)) if len(top_dirs) == 1 else os.path.basename(in_path).replace(".tar.gz", "")
+                room_name, ok = QInputDialog.getText(self, "导入房间名", "导入后保存为房间名称：", text=suggested)
+                if not ok or not room_name.strip():
+                    return
+                room_name = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", room_name.strip())
+                dest_dir = os.path.join(MAPS_DIR, room_name)
+                os.makedirs(dest_dir, exist_ok=True)
+                for m in members:
+                    fname = os.path.basename(m.name)
+                    if fname:
+                        src_f = tar.extractfile(m)
+                        if src_f is not None:
+                            with open(os.path.join(dest_dir, fname), "wb") as out_f:
+                                shutil.copyfileobj(src_f, out_f)
+            self._refresh_map_list(select_name=room_name)
+            self._refresh_waypoint_list()
+            self.refresh_hardware_status()
+            self.append_log("导入", f"已导入房间 [{room_name}]")
+            QMessageBox.information(self, "导入成功", f"已导入到房间 [{room_name}]！")
+        except Exception as exc:
+            QMessageBox.warning(self, "导入失败", str(exc))
+
+    # ---------- 日志与状态 ----------
     def append_log(self, tag: str, text: str):
         ts = datetime.now().strftime("%H:%M:%S")
+        last_line = ""
         for line in text.rstrip().splitlines():
             if line.strip():
-                self.log_view.appendPlainText(f"[{ts}] [{tag}] {line}")
+                last_line = line.strip()
+                self.log_view.appendPlainText(f"[{ts}] [{tag}] {last_line}")
         self.log_view.moveCursor(QTextCursor.End)
+        if last_line:
+            self.status_bar.setText(f"[{tag}] {last_line[:90]}")
+
+    def _set_chip_style(self, chip: QLabel, text: str, state: str):
+        chip.setText(text)
+        styles = {
+            "ok": "background:#ECFDF3; color:#067647; border-radius:12px; padding:5px 11px; font-weight:600;",
+            "warn": "background:#FFFAEB; color:#B54708; border-radius:12px; padding:5px 11px; font-weight:600;",
+            "err": "background:#FEF3F2; color:#B42318; border-radius:12px; padding:5px 11px; font-weight:600;",
+            "idle": "background:#EEF2F7; color:#475467; border-radius:12px; padding:5px 11px;",
+        }
+        chip.setStyleSheet(styles.get(state, styles["idle"]))
 
     def _start_status_timer(self):
         self.timer = QTimer(self)
@@ -673,67 +727,31 @@ class NavLauncherWindow(QMainWindow):
         QTimer.singleShot(200, self.refresh_hardware_status)
 
     def refresh_hardware_status(self):
-        # 1. 检查雷达连通
         try:
-            r = subprocess.run(
-                ["ping", "-c", "1", "-W", "1", "192.168.1.162"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2,
-            )
-            if r.returncode == 0:
-                self.lbl_lidar.setText("● 雷达 192.168.1.162: 在线")
-                self.lbl_lidar.setStyleSheet(
-                    "background-color:#1b2e22; border:1px solid #3fb950; border-radius:10px; padding:4px 10px; color:#3fb950;"
-                )
-            else:
-                self.lbl_lidar.setText("● 雷达 192.168.1.162: 离线")
-                self.lbl_lidar.setStyleSheet(
-                    "background-color:#222936; border:1px solid #484f58; border-radius:10px; padding:4px 10px; color:#8b949e;"
-                )
+            r = subprocess.run(["ping", "-c", "1", "-W", "1", "192.168.1.162"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+            self._set_chip_style(self.lbl_lidar, "雷达 在线" if r.returncode == 0 else "雷达 离线",
+                                 "ok" if r.returncode == 0 else "idle")
         except Exception:
             pass
 
-        # 2. 检查 can0 状态
         try:
-            r = subprocess.run(
-                ["ip", "-br", "link", "show", "can0"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-            )
+            r = subprocess.run(["ip", "-br", "link", "show", "can0"], capture_output=True, text=True, timeout=2)
             if r.returncode == 0 and "UP" in r.stdout:
-                self.lbl_can.setText("● 底盘 can0: UP")
-                self.lbl_can.setStyleSheet(
-                    "background-color:#1b2e22; border:1px solid #3fb950; border-radius:10px; padding:4px 10px; color:#3fb950;"
-                )
+                self._set_chip_style(self.lbl_can, "CAN 已启动", "ok")
             elif r.returncode == 0:
-                self.lbl_can.setText("● 底盘 can0: DOWN")
-                self.lbl_can.setStyleSheet(
-                    "background-color:#332a18; border:1px solid #d29922; border-radius:10px; padding:4px 10px; color:#d29922;"
-                )
+                self._set_chip_style(self.lbl_can, "CAN 未激活", "warn")
             else:
-                self.lbl_can.setText("● 底盘 can0: 未接入")
-                self.lbl_can.setStyleSheet(
-                    "background-color:#222936; border:1px solid #484f58; border-radius:10px; padding:4px 10px; color:#8b949e;"
-                )
+                self._set_chip_style(self.lbl_can, "CAN 未接入", "idle")
         except Exception:
             pass
 
-        # 3. 检查当前选中的 2D 地图
-        map_name = self.current_map_name()
+        name = self.current_map_name()
         if os.path.exists(self.current_map_yaml()):
-            self.lbl_map.setText(f"● 地图 [{map_name}]: 2D就绪")
-            self.lbl_map.setStyleSheet(
-                "background-color:#1b2e22; border:1px solid #3fb950; border-radius:10px; padding:4px 10px; color:#3fb950;"
-            )
+            self._set_chip_style(self.lbl_map, f"地图 {name}", "ok")
         else:
-            self.lbl_map.setText(f"● 地图 [{map_name}]: 未转2D")
-            self.lbl_map.setStyleSheet(
-                "background-color:#332a18; border:1px solid #d29922; border-radius:10px; padding:4px 10px; color:#d29922;"
-            )
+            self._set_chip_style(self.lbl_map, f"{name} 未转2D", "warn")
 
-        # 4. 异步刷新底盘电量与电压（不阻塞界面）
         self._poll_battery_async()
 
     def _poll_battery_async(self):
@@ -741,10 +759,7 @@ class NavLauncherWindow(QMainWindow):
             return
         ranger_proc = self.processes.get("ranger_base")
         if not ranger_proc or ranger_proc.state() == QProcess.NotRunning:
-            self.lbl_battery.setText("● 电量: 未连底盘")
-            self.lbl_battery.setStyleSheet(
-                "background-color:#222936; border:1px solid #484f58; border-radius:10px; padding:4px 10px; color:#8b949e;"
-            )
+            self._set_chip_style(self.lbl_battery, "电量 --", "idle")
             return
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.MergedChannels)
@@ -761,7 +776,7 @@ class NavLauncherWindow(QMainWindow):
         pct = float(m_pct.group(1)) if m_pct else None
         vol = float(m_vol.group(1)) if m_vol else None
         if vol is not None and vol > 100.0:
-            vol = vol / 10.0  # Ranger Mini 3.0 原始字段为 0.1V 单位
+            vol /= 10.0
         parts = []
         if pct is not None:
             parts.append(f"{pct:.0f}%")
@@ -769,15 +784,17 @@ class NavLauncherWindow(QMainWindow):
             parts.append(f"{vol:.1f}V")
         text = " ".join(parts)
         if pct is not None and pct < 20.0:
-            self.lbl_battery.setText(f"● 低电量警告: {text}")
-            self.lbl_battery.setStyleSheet(
-                "background-color:#5c1f26; border:1px solid #f85149; border-radius:10px; padding:4px 10px; color:#ff7b72; font-weight:bold;"
-            )
+            self._set_chip_style(self.lbl_battery, f"低电量 {text}", "err")
         else:
-            self.lbl_battery.setText(f"● 电量: {text}")
-            self.lbl_battery.setStyleSheet(
-                "background-color:#1b2e22; border:1px solid #3fb950; border-radius:10px; padding:4px 10px; color:#3fb950;"
-            )
+            self._set_chip_style(self.lbl_battery, f"电量 {text}", "ok")
+
+    # ---------- 服务启停 ----------
+    def _set_btn_running(self, key: str, is_running: bool):
+        btn, idle_text, run_text = self.service_buttons[key]
+        btn.setText(run_text if is_running else idle_text)
+        btn.setProperty("running", "true" if is_running else "false")
+        btn.style().unpolish(btn)
+        btn.style().polish(btn)
 
     def toggle_service(self, key: str):
         if key in self.processes and self.processes[key].state() != QProcess.NotRunning:
@@ -786,32 +803,20 @@ class NavLauncherWindow(QMainWindow):
             self.start_service(key)
 
     def start_service(self, key: str):
-        row = self.service_rows[key]
-
-        # 两个雷达驱动互斥，防止端口冲突
         mutex_pair = {"livox_msg": "livox_nav", "livox_nav": "livox_msg"}
         if key in mutex_pair:
             other = mutex_pair[key]
             if other in self.processes and self.processes[other].state() != QProcess.NotRunning:
-                self.append_log("系统", f"自动停止冲突模块: {self.service_rows[other].title}")
                 self.stop_service(other)
 
-        cur_dir = self.current_map_dir()
-        cur_yaml = self.current_map_yaml()
-
-        if key == "nav2" and not os.path.exists(cur_yaml):
-            QMessageBox.warning(
-                self,
-                "未找到 2D 地图",
-                f"当前选中的地图 [{self.current_map_name()}] 尚未生成 2D 地图：\n{cur_yaml}\n\n请先建图并点击「保存 3D 点云地图」和「转换为 Nav2 2D 地图」。",
-            )
+        if key == "nav2" and not os.path.exists(self.current_map_yaml()):
+            QMessageBox.warning(self, "未找到 2D 地图", f"房间 [{self.current_map_name()}] 尚未生成 2D 地图，请先在「地图构建」页建图并转换。")
             return
 
-        # 按当前选中的房间/地图动态生成命令（通过纯 ASCII 软链接 ~/maps/current 避免中文路径导致 Nav2 map_server 加载失败）
         self._update_active_symlink()
         active_dir = os.path.join(MAPS_DIR, "current")
         active_yaml = os.path.join(active_dir, "map.yaml")
-        cmd = row.command
+        cmd = self.service_cmds[key]
         if key == "nav2":
             cmd = f"{ROS_SETUP} && exec ros2 launch ranger_nav2 nav2_bringup.launch.py map:={shlex.quote(active_yaml)} cloud_topic:=/livox/lidar use_rviz:=true"
         elif key == "path_record":
@@ -820,10 +825,10 @@ class NavLauncherWindow(QMainWindow):
             cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {shlex.quote(os.path.join(active_dir, 'recorded_path.json'))}"
         elif key == "path_play_rev":
             cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {shlex.quote(os.path.join(active_dir, 'recorded_path.json'))} --reverse"
-        elif key == "tcp_bridge":
-            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 mobile_base_nav2_bridge.py --ros-args -p maps_dir:={shlex.quote(active_dir)}"
         elif key == "pose_saver":
             cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 pose_saver.py --output {shlex.quote(os.path.join(active_dir, 'last_pose.json'))}"
+        elif key == "tcp_bridge":
+            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 mobile_base_nav2_bridge.py --ros-args -p maps_dir:={shlex.quote(active_dir)}"
         elif key == "bag_record":
             bags_dir = os.path.join(MAPS_DIR, "bags")
             os.makedirs(bags_dir, exist_ok=True)
@@ -833,7 +838,6 @@ class NavLauncherWindow(QMainWindow):
                 "/scan /odom /tf /tf_static /cmd_vel /cmd_vel_nav /amcl_pose /system_state"
             )
 
-        # 清理同模块可能残留的后台孤儿进程，防止出现双 ranger_base / 多 livox 导致 TF 来回跳变
         stale_patterns = {
             "livox_msg": "livox_ros_driver2_node",
             "livox_nav": "livox_ros_driver2_node",
@@ -851,29 +855,22 @@ class NavLauncherWindow(QMainWindow):
 
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.MergedChannels)
+        label = self.service_buttons[key][1]
         proc.readyReadStandardOutput.connect(
-            lambda k=key, p=proc: self.append_log(
-                self.service_rows[k].title,
-                bytes(p.readAllStandardOutput()).decode("utf-8", errors="replace"),
-            )
+            lambda l=label, p=proc: self.append_log(l, bytes(p.readAllStandardOutput()).decode("utf-8", errors="replace"))
         )
         proc.finished.connect(lambda code, status, k=key: self._on_service_finished(k, code))
-
-        # 使用 setsid 让每个服务拥有独立进程组，停止时可彻底清理所有子进程
         proc.start("setsid", ["bash", "-lc", cmd])
         self.processes[key] = proc
-        row.set_running(True)
-        self.append_log(row.title, f"正在启动... (PID {proc.processId()})")
+        self._set_btn_running(key, True)
+        self.append_log(label, "已启动")
 
     def stop_service(self, key: str):
         proc = self.processes.get(key)
-        row = self.service_rows[key]
         if not proc or proc.state() == QProcess.NotRunning:
-            row.set_running(False)
+            self._set_btn_running(key, False)
             return
-
         pid = proc.processId()
-        self.append_log(row.title, f"正在停止 (PGID {pid})...")
         if pid > 0:
             try:
                 os.killpg(pid, signal.SIGINT)
@@ -889,66 +886,37 @@ class NavLauncherWindow(QMainWindow):
                 pass
 
     def _on_service_finished(self, key: str, code: int):
-        row = self.service_rows[key]
-        row.set_running(False)
-        self.append_log(row.title, f"已停止 (exit code={code})")
+        self._set_btn_running(key, False)
+        self.append_log(self.service_buttons[key][1], f"已停止 (code={code})")
 
     def stop_all_services(self):
         for key in list(self.processes.keys()):
             self.stop_service(key)
+        self.append_log("系统", "已发送全部停止指令")
 
     def _run_oneshot(self, tag: str, program: str, args: list[str]):
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.MergedChannels)
         proc.readyReadStandardOutput.connect(
-            lambda p=proc, t=tag: self.append_log(
-                t, bytes(p.readAllStandardOutput()).decode("utf-8", errors="replace")
-            )
+            lambda p=proc, t=tag: self.append_log(t, bytes(p.readAllStandardOutput()).decode("utf-8", errors="replace"))
         )
         proc.finished.connect(
             lambda code, status, t=tag, p=proc: (
-                self.append_log(t, f"执行完成 (exit code={code})"),
+                self.append_log(t, f"完成 (code={code})"),
                 self.refresh_hardware_status(),
                 self.oneshot_procs.remove(p) if p in self.oneshot_procs else None,
             )
         )
         self.oneshot_procs.append(proc)
-        self.append_log(tag, "开始执行...")
+        self.append_log(tag, "执行中...")
         proc.start(program, args)
 
-    def bringup_can0(self):
-        cmd = (
-            "modprobe gs_usb && "
-            "(ip link set can0 down 2>/dev/null || true) && "
-            "ip link set can0 up type can bitrate 500000 && "
-            "ip -br link show can0"
-        )
-        self._run_oneshot("激活 CAN", "pkexec", ["bash", "-c", cmd])
-
-    def bringup_lidar_net(self):
-        cmd = (
-            'nmcli connection up "有线连接 2" && '
-            "ip route get 192.168.1.162 && "
-            "ping -c 2 -W 1 192.168.1.162"
-        )
-        self._run_oneshot("雷达网口", "bash", ["-lc", cmd])
-
-    def toggle_estop(self):
-        self.estop_active = not self.estop_active
-        val = "true" if self.estop_active else "false"
-        if self.estop_active:
-            self.btn_estop.setText("解除急停 (已锁定)")
-        else:
-            self.btn_estop.setText("软件急停 (E-Stop)")
-        cmd = f"{ROS_SETUP} && ros2 service call /cmd_vel_arbiter/set_estop std_srvs/srv/SetBool '{{data: {val}}}'"
-        self._run_oneshot("软件急停", "bash", ["-lc", cmd])
-
+    # ---------- 点位管理 ----------
     def _load_room_waypoints(self) -> list[dict]:
         cur_dir = self.current_map_dir()
         pos_file = os.path.join(cur_dir, "robot_positions.txt")
         wp_file = os.path.join(cur_dir, "waypoints.json")
         items: list[dict] = []
-
         if os.path.exists(pos_file):
             with open(pos_file, "r", encoding="utf-8") as f:
                 for line in f:
@@ -958,17 +926,12 @@ class NavLauncherWindow(QMainWindow):
                     parts = s.split()
                     if len(parts) >= 6:
                         items.append({
-                            "id": len(items),
-                            "x": float(parts[0]),
-                            "y": float(parts[1]),
-                            "z": float(parts[2]),
-                            "roll": float(parts[3]),
-                            "pitch": float(parts[4]),
-                            "yaw": float(parts[5]),
+                            "id": len(items), "x": float(parts[0]), "y": float(parts[1]),
+                            "z": float(parts[2]), "roll": float(parts[3]),
+                            "pitch": float(parts[4]), "yaw": float(parts[5]),
                             "label": " ".join(parts[6:]) if len(parts) > 6 else "",
                         })
             return items
-
         if os.path.exists(wp_file):
             try:
                 with open(wp_file, "r", encoding="utf-8") as f:
@@ -976,13 +939,9 @@ class NavLauncherWindow(QMainWindow):
                 for k, v in data.items():
                     items.append({
                         "id": int(k) if str(k).isdigit() else len(items),
-                        "x": float(v.get("x", 0.0)),
-                        "y": float(v.get("y", 0.0)),
-                        "z": 0.0,
-                        "roll": 0.0,
-                        "pitch": 0.0,
-                        "yaw": float(v.get("yaw", 0.0)),
-                        "label": str(v.get("label", "")),
+                        "x": float(v.get("x", 0.0)), "y": float(v.get("y", 0.0)),
+                        "z": 0.0, "roll": 0.0, "pitch": 0.0,
+                        "yaw": float(v.get("yaw", 0.0)), "label": str(v.get("label", "")),
                     })
             except Exception:
                 pass
@@ -998,75 +957,76 @@ class NavLauncherWindow(QMainWindow):
             for idx, it in enumerate(items):
                 lbl = it.get("label", "").strip()
                 suffix = f" {lbl}" if lbl else ""
-                f.write(
-                    f"{it['x']:.4f} {it['y']:.4f} {it.get('z', 0.0):.4f} "
-                    f"{it.get('roll', 0.0):.4f} {it.get('pitch', 0.0):.4f} {it['yaw']:.4f}{suffix}\n"
-                )
-                wp_json[str(idx)] = {
-                    "x": round(it["x"], 4),
-                    "y": round(it["y"], 4),
-                    "yaw": round(it["yaw"], 4),
-                    "label": lbl,
-                }
+                f.write(f"{it['x']:.4f} {it['y']:.4f} {it.get('z', 0.0):.4f} "
+                        f"{it.get('roll', 0.0):.4f} {it.get('pitch', 0.0):.4f} {it['yaw']:.4f}{suffix}\n")
+                wp_json[str(idx)] = {"x": round(it["x"], 4), "y": round(it["y"], 4),
+                                     "yaw": round(it["yaw"], 4), "label": lbl}
         with open(wp_file, "w", encoding="utf-8") as f:
             json.dump(wp_json, f, indent=2, ensure_ascii=False)
 
     def _refresh_waypoint_list(self):
         self.wp_list.clear()
-        items = self._load_room_waypoints()
-        for idx, it in enumerate(items):
+        self.quick_wp_combo.clear()
+        for idx, it in enumerate(self._load_room_waypoints()):
             name = it["label"] or f"点位 {idx}"
             deg = math.degrees(it["yaw"])
-            row_item = QListWidgetItem(f"[{idx}] {name}  ({it['x']:.2f}, {it['y']:.2f}, {deg:.0f}°)")
+            txt = f"[{idx}] {name}  ({it['x']:.2f}, {it['y']:.2f}, {deg:.0f}°)"
+            row_item = QListWidgetItem(txt)
             row_item.setData(Qt.UserRole, it)
             self.wp_list.addItem(row_item)
+            self.quick_wp_combo.addItem(txt, it)
 
-    def _get_selected_waypoint(self) -> dict | None:
+    def _goto_wp(self, wp: dict):
+        self._update_active_symlink()
+        active_dir = os.path.join(MAPS_DIR, "current")
+        wp_id = int(wp["id"])
+        name = wp.get("label") or f"点位 {wp_id}"
+        cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 ros2_nav_cli.py goto --id {wp_id} --cid {wp_id} --maps-dir {shlex.quote(active_dir)}"
+        self._run_oneshot(f"前往 {name}", "bash", ["-lc", cmd])
+
+    def _localize_wp(self, wp: dict):
+        name = wp.get("label") or f"点位 {wp['id']}"
+        cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 set_initial_pose.py --x {wp['x']:.4f} --y {wp['y']:.4f} --yaw {wp['yaw']:.4f}"
+        self._run_oneshot(f"定位至 {name}", "bash", ["-lc", cmd])
+
+    def goto_quick_waypoint(self):
+        wp = self.quick_wp_combo.currentData()
+        if not wp:
+            QMessageBox.information(self, "提示", "当前房间暂无点位，请先在「点位管理」页录点。")
+            return
+        self._goto_wp(wp)
+
+    def localize_quick_waypoint(self):
+        wp = self.quick_wp_combo.currentData()
+        if not wp:
+            QMessageBox.information(self, "提示", "当前房间暂无点位。")
+            return
+        self._localize_wp(wp)
+
+    def goto_selected_waypoint(self):
         item = self.wp_list.currentItem()
         if not item:
-            QMessageBox.information(self, "提示", "请先在点位列表中选中一个点位。")
-            return None
-        return item.data(Qt.UserRole)
+            QMessageBox.information(self, "提示", "请先选中一个点位。")
+            return
+        self._goto_wp(item.data(Qt.UserRole))
+
+    def localize_to_selected_waypoint(self):
+        item = self.wp_list.currentItem()
+        if not item:
+            QMessageBox.information(self, "提示", "请先选中一个点位。")
+            return
+        self._localize_wp(item.data(Qt.UserRole))
 
     def record_waypoint(self):
-        label, ok = QInputDialog.getText(
-            self,
-            "记录当前点位",
-            f"为房间 [{self.current_map_name()}] 的当前点位起个名字（可留空，如：门口、实验台1、充电桩）：",
-        )
+        label, ok = QInputDialog.getText(self, "记录当前点位", f"为房间 [{self.current_map_name()}] 的当前点位命名（如 门口、实验台1）：")
         if not ok:
             return
         cur_dir = self.current_map_dir()
         label_clean = label.strip().replace(" ", "_")
         label_arg = f" --label {shlex.quote(label_clean)}" if label_clean else ""
         cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 record_waypoint.py --maps-dir {shlex.quote(cur_dir)}{label_arg}"
-        self._run_oneshot(f"记录点位[{self.current_map_name()}]", "bash", ["-lc", cmd])
+        self._run_oneshot("记录点位", "bash", ["-lc", cmd])
         QTimer.singleShot(2800, self._refresh_waypoint_list)
-
-    def goto_selected_waypoint(self):
-        wp = self._get_selected_waypoint()
-        if not wp:
-            return
-        self._update_active_symlink()
-        active_dir = os.path.join(MAPS_DIR, "current")
-        wp_id = int(wp["id"])
-        name = wp.get("label") or f"点位 {wp_id}"
-        cmd = (
-            f"{ROS_SETUP} && ros2 run ranger_nav2 ros2_nav_cli.py goto "
-            f"--id {wp_id} --cid {wp_id} --maps-dir {shlex.quote(active_dir)}"
-        )
-        self._run_oneshot(f"前往[{name}]", "bash", ["-lc", cmd])
-
-    def localize_to_selected_waypoint(self):
-        wp = self._get_selected_waypoint()
-        if not wp:
-            return
-        name = wp.get("label") or f"点位 {wp['id']}"
-        cmd = (
-            f"{ROS_SETUP} && ros2 run ranger_nav2 set_initial_pose.py "
-            f"--x {wp['x']:.4f} --y {wp['y']:.4f} --yaw {wp['yaw']:.4f}"
-        )
-        self._run_oneshot(f"定位到[{name}]", "bash", ["-lc", cmd])
 
     def delete_selected_waypoint(self):
         row = self.wp_list.currentRow()
@@ -1076,118 +1036,50 @@ class NavLauncherWindow(QMainWindow):
         items = self._load_room_waypoints()
         if row >= len(items):
             return
-        target = items[row]
-        name = target.get("label") or f"点位 {row}"
-        reply = QMessageBox.question(
-            self,
-            "确认删除点位",
-            f"确定要删除 [{row}] {name} 吗？",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if reply != QMessageBox.Yes:
+        name = items[row].get("label") or f"点位 {row}"
+        if QMessageBox.question(self, "确认删除", f"确定删除 [{row}] {name}？",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         items.pop(row)
         self._save_room_waypoints(items)
         self._refresh_waypoint_list()
-        self.append_log("点位管理", f"已删除点位: [{row}] {name}")
-
-    def open_map_editor(self):
-        pgm_path = os.path.join(self.current_map_dir(), "map.pgm")
-        if not os.path.exists(pgm_path):
-            QMessageBox.warning(
-                self,
-                "未找到 2D 地图",
-                f"当前房间 [{self.current_map_name()}] 尚未生成 map.pgm：\n{pgm_path}\n\n请先建图并点击「2. 转换为 Nav2 2D 地图」。",
-            )
-            return
-        subprocess.Popen(["python3", MAP_EDITOR_SCRIPT, pgm_path])
-        self.append_log("2D 地图修图", f"已打开修图工具: {pgm_path}")
+        self.append_log("点位", f"已删除 [{row}] {name}")
 
     def restore_last_pose(self):
         last_file = os.path.join(self.current_map_dir(), "last_pose.json")
         if not os.path.exists(last_file):
-            QMessageBox.information(
-                self,
-                "未找到上次位置",
-                f"当前房间 [{self.current_map_name()}] 还没有记录过 last_pose.json。\n\n请先开启「自动记录位姿 (pose_saver)」并完成一次定位，或直接用「定位到此点」/ RViz2 手动定位。",
-            )
+            QMessageBox.information(self, "未找到上次位置", f"房间 [{self.current_map_name()}] 尚无 last_pose.json，请先开启自动记录位姿或手动定位。")
             return
-        try:
-            with open(last_file, "r", encoding="utf-8") as f:
-                p = json.load(f)
-            x, y, yaw = float(p["x"]), float(p["y"]), float(p["yaw"])
-        except Exception as exc:
-            QMessageBox.warning(self, "读取失败", f"last_pose.json 格式异常：{exc}")
-            return
-        cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 set_initial_pose.py --x {x:.4f} --y {y:.4f} --yaw {yaw:.4f}"
-        self._run_oneshot(f"恢复上次位置[{self.current_map_name()}]", "bash", ["-lc", cmd])
+        with open(last_file, "r", encoding="utf-8") as f:
+            p = json.load(f)
+        cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 set_initial_pose.py --x {float(p['x']):.4f} --y {float(p['y']):.4f} --yaw {float(p['yaw']):.4f}"
+        self._run_oneshot("恢复上次位置", "bash", ["-lc", cmd])
 
-    def export_current_map(self):
-        name = self.current_map_name()
-        src_dir = self.current_map_dir()
-        default_out = os.path.expanduser(f"~/{name}_map_backup.tar.gz")
-        out_path, _ = QFileDialog.getSaveFileName(
-            self, "导出当前房间数据包", default_out, "Tar.gz 压缩包 (*.tar.gz)"
-        )
-        if not out_path:
-            return
-        if not out_path.endswith(".tar.gz"):
-            out_path += ".tar.gz"
-        try:
-            with tarfile.open(out_path, "w:gz") as tar:
-                for fn in os.listdir(src_dir):
-                    full = os.path.join(src_dir, fn)
-                    if os.path.isfile(full):
-                        tar.add(full, arcname=os.path.join(name, fn))
-            self.append_log("导出房间包", f"已导出房间 [{name}] 到: {out_path}")
-            QMessageBox.information(self, "导出成功", f"房间 [{name}] 数据包已导出：\n{out_path}")
-        except Exception as exc:
-            QMessageBox.warning(self, "导出失败", str(exc))
+    # ---------- 硬件与建图工具 ----------
+    def toggle_estop(self):
+        self.estop_active = not self.estop_active
+        val = "true" if self.estop_active else "false"
+        self.btn_estop.setText("解除急停" if self.estop_active else "软件急停")
+        self.btn_estop.setProperty("estopActive", "true" if self.estop_active else "false")
+        self.btn_estop.style().unpolish(self.btn_estop)
+        self.btn_estop.style().polish(self.btn_estop)
+        cmd = f"{ROS_SETUP} && ros2 service call /cmd_vel_arbiter/set_estop std_srvs/srv/SetBool '{{data: {val}}}'"
+        self._run_oneshot("软件急停", "bash", ["-lc", cmd])
 
-    def import_map_archive(self):
-        in_path, _ = QFileDialog.getOpenFileName(
-            self, "选择要导入的房间数据包", os.path.expanduser("~"), "Tar.gz 压缩包 (*.tar.gz)"
-        )
-        if not in_path:
-            return
-        try:
-            with tarfile.open(in_path, "r:gz") as tar:
-                members = [m for m in tar.getmembers() if m.isfile() and ".." not in m.name and not m.name.startswith("/")]
-                if not members:
-                    raise ValueError("压缩包为空或不包含有效文件")
-                top_dirs = {m.name.split("/")[0] for m in members if "/" in m.name}
-                suggested = next(iter(top_dirs)) if len(top_dirs) == 1 else os.path.basename(in_path).replace(".tar.gz", "")
-                room_name, ok = QInputDialog.getText(self, "确认导入房间名", "导入后保存为房间名称：", text=suggested)
-                if not ok or not room_name.strip():
-                    return
-                room_name = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", room_name.strip())
-                dest_dir = os.path.join(MAPS_DIR, room_name)
-                os.makedirs(dest_dir, exist_ok=True)
-                for m in members:
-                    fname = os.path.basename(m.name)
-                    if not fname:
-                        continue
-                    src_f = tar.extractfile(m)
-                    if src_f is not None:
-                        with open(os.path.join(dest_dir, fname), "wb") as out_f:
-                            shutil.copyfileobj(src_f, out_f)
-            self._refresh_map_list(select_name=room_name)
-            self._refresh_waypoint_list()
-            self.refresh_hardware_status()
-            self.append_log("导入房间包", f"已导入到房间 [{room_name}] ({dest_dir})")
-            QMessageBox.information(self, "导入成功", f"已导入到房间 [{room_name}]！")
-        except Exception as exc:
-            QMessageBox.warning(self, "导入失败", str(exc))
+    def bringup_can0(self):
+        cmd = "modprobe gs_usb && (ip link set can0 down 2>/dev/null || true) && ip link set can0 up type can bitrate 500000 && ip -br link show can0"
+        self._run_oneshot("激活 CAN", "pkexec", ["bash", "-c", cmd])
 
-    def build_topology(self):
-        cur_dir = self.current_map_dir()
-        cmd = f"python3 {TOPOLOGY_SCRIPT} --maps-dir {shlex.quote(cur_dir)}"
-        self._run_oneshot(f"生成拓扑[{self.current_map_name()}]", "bash", ["-lc", cmd])
+    def bringup_lidar_net(self):
+        cmd = 'nmcli connection up "有线连接 2" && ip route get 192.168.1.162 && ping -c 2 -W 1 192.168.1.162'
+        self._run_oneshot("雷达网口", "bash", ["-lc", cmd])
 
     def check_chassis_state(self):
-        cmd = f"{ROS_SETUP} && timeout 3 ros2 topic echo --once /system_state"
-        self._run_oneshot("底盘状态", "bash", ["-lc", cmd])
+        self._run_oneshot("底盘状态", "bash", ["-lc", f"{ROS_SETUP} && timeout 3 ros2 topic echo --once /system_state"])
+
+    def build_topology(self):
+        cmd = f"python3 {TOPOLOGY_SCRIPT} --maps-dir {shlex.quote(self.current_map_dir())}"
+        self._run_oneshot("生成拓扑图", "bash", ["-lc", cmd])
 
     def save_3d_map(self):
         cur_dir = self.current_map_dir()
@@ -1196,48 +1088,43 @@ class NavLauncherWindow(QMainWindow):
             f"{ROS_SETUP} && ros2 service call /map_save std_srvs/srv/Trigger '{{}}' && "
             f"mkdir -p {shlex.quote(cur_dir)} && "
             f"for f in {shlex.quote(os.path.join(WS_ROOT, 'test.pcd'))} {shlex.quote(os.path.expanduser('~/test.pcd'))} {shlex.quote(PCD_PATH)}; do "
-            f"[ -f \"$f\" ] && cp -f \"$f\" {shlex.quote(dest_pcd)} && echo \"已备份 3D 点云到: {dest_pcd}\" && break; "
-            f"done"
+            f"[ -f \"$f\" ] && cp -f \"$f\" {shlex.quote(dest_pcd)} && echo \"已保存 3D 点云: {dest_pcd}\" && break; done"
         )
-        self._run_oneshot(f"保存 3D 地图[{self.current_map_name()}]", "bash", ["-lc", cmd])
+        self._run_oneshot("保存 3D 地图", "bash", ["-lc", cmd])
 
     def _find_latest_pcd(self) -> str | None:
-        cur_pcd = os.path.join(self.current_map_dir(), "scans.pcd")
         candidates = [
-            cur_pcd,
+            os.path.join(self.current_map_dir(), "scans.pcd"),
             os.path.join(WS_ROOT, "test.pcd"),
             os.path.expanduser("~/test.pcd"),
             PCD_PATH,
             os.path.join(WS_ROOT, "ros2_ws/src/FAST_LIO_ROS2/PCD/test.pcd"),
         ]
         existing = [p for p in candidates if os.path.exists(p)]
-        if not existing:
-            return None
-        return max(existing, key=os.path.getmtime)
+        return max(existing, key=os.path.getmtime) if existing else None
 
     def convert_pcd_to_pgm(self):
         pcd_file = self._find_latest_pcd()
         if not pcd_file:
-            QMessageBox.warning(
-                self,
-                "未找到点云文件",
-                "未检测到已保存的 .pcd 地图文件。\n\n请先运行 FAST-LIO2 建图并点击「保存 3D 点云地图」。",
-            )
+            QMessageBox.warning(self, "未找到点云文件", "请先运行 FAST-LIO2 建图并点击「保存 3D 点云」。")
             return
         cur_dir = self.current_map_dir()
         map_name = self.current_map_name()
-        self.append_log("PCD 转 2D 地图", f"目标房间: [{map_name}] | 使用点云文件: {pcd_file}")
-        cmd = (
-            f"mkdir -p {shlex.quote(cur_dir)} && "
-            f"python3 {PCD2PGM_SCRIPT} {shlex.quote(pcd_file)} -o {shlex.quote(cur_dir)} -n map --z-min 0.15 --z-max 1.5"
-        )
-        self._run_oneshot(f"PCD 转 2D[{map_name}]", "bash", ["-lc", cmd])
+        cmd = f"mkdir -p {shlex.quote(cur_dir)} && python3 {PCD2PGM_SCRIPT} {shlex.quote(pcd_file)} -o {shlex.quote(cur_dir)} -n map --z-min 0.15 --z-max 1.5"
+        self._run_oneshot("转 2D 地图", "bash", ["-lc", cmd])
         QTimer.singleShot(2500, lambda: self._refresh_map_list(select_name=map_name))
 
+    def open_map_editor(self):
+        pgm_path = os.path.join(self.current_map_dir(), "map.pgm")
+        if not os.path.exists(pgm_path):
+            QMessageBox.warning(self, "未找到 2D 地图", f"房间 [{self.current_map_name()}] 尚未生成 map.pgm。")
+            return
+        subprocess.Popen(["python3", MAP_EDITOR_SCRIPT, pgm_path])
+        self.append_log("地图修图", f"已打开 {pgm_path}")
+
     def open_teleop_terminal(self):
-        cmd = f"{ROS_SETUP} && ros2 run teleop_twist_keyboard teleop_twist_keyboard; exec bash"
-        subprocess.Popen(["gnome-terminal", "--", "bash", "-lc", cmd])
-        self.append_log("键盘遥控", "已在新终端打开 teleop_twist_keyboard。")
+        subprocess.Popen(["gnome-terminal", "--", "bash", "-lc", f"{ROS_SETUP} && ros2 run teleop_twist_keyboard teleop_twist_keyboard; exec bash"])
+        self.append_log("键盘遥控", "已打开遥控终端")
 
     def closeEvent(self, event):
         for proc in list(self.processes.values()):
@@ -1264,7 +1151,7 @@ class NavLauncherWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    app.setStyleSheet(DARK_STYLE)
+    app.setStyleSheet(LIGHT_STYLE)
     win = NavLauncherWindow()
     win.show()
     sys.exit(app.exec_())
