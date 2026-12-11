@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 from datetime import datetime
 
 from PyQt5.QtCore import QProcess, QTimer, Qt
@@ -19,6 +20,7 @@ from PyQt5.QtGui import QFont, QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QGroupBox,
@@ -239,6 +241,9 @@ class NavLauncherWindow(QMainWindow):
         self.lbl_can.setObjectName("statusPill")
         self.lbl_map = QLabel("2D 地图: 检测中...")
         self.lbl_map.setObjectName("statusPill")
+        self.lbl_battery = QLabel("● 电量: --")
+        self.lbl_battery.setObjectName("statusPill")
+        self._battery_proc: QProcess | None = None
 
         self.estop_active = False
 
@@ -256,6 +261,7 @@ class NavLauncherWindow(QMainWindow):
         top_bar.addWidget(self.lbl_lidar)
         top_bar.addWidget(self.lbl_can)
         top_bar.addWidget(self.lbl_map)
+        top_bar.addWidget(self.lbl_battery)
         top_bar.addStretch(1)
         top_bar.addWidget(btn_refresh)
         top_bar.addWidget(self.btn_estop)
@@ -333,6 +339,18 @@ class NavLauncherWindow(QMainWindow):
                 f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {MAPS_DIR}/recorded_path.json --reverse",
             ),
             (
+                "pose_saver",
+                "自动记录位姿 (pose_saver)",
+                "每 3 秒自动保存 /amcl_pose 到当前房间，便于下次一键恢复位置",
+                f"{ROS_SETUP} && exec ros2 run ranger_nav2 pose_saver.py",
+            ),
+            (
+                "bag_record",
+                "录制调试包 (ros2 bag)",
+                "一键录下 /scan /odom /tf /cmd_vel /amcl_pose 到 ~/maps/bags/ 便于排错",
+                f"{ROS_SETUP} && exec ros2 bag record /scan /odom /tf /tf_static /cmd_vel /cmd_vel_nav /amcl_pose /system_state",
+            ),
+            (
                 "tcp_bridge",
                 "TCP 桥接与拓扑导航 (端口 12345)",
                 "提供 TCP JSON 接口 (0.5s 心跳 + 拓扑最短路 + 相对微调)",
@@ -366,9 +384,17 @@ class NavLauncherWindow(QMainWindow):
         btn_del_map = QPushButton("删除当前")
         btn_del_map.clicked.connect(self.delete_current_map)
 
+        btn_export_map = QPushButton("导出房间包 (.tar.gz)")
+        btn_export_map.clicked.connect(self.export_current_map)
+
+        btn_import_map = QPushButton("导入房间包 (.tar.gz)")
+        btn_import_map.clicked.connect(self.import_map_archive)
+
         maps_grid.addWidget(self.map_combo, 0, 0, 1, 2)
         maps_grid.addWidget(btn_new_map, 1, 0)
         maps_grid.addWidget(btn_del_map, 1, 1)
+        maps_grid.addWidget(btn_export_map, 2, 0)
+        maps_grid.addWidget(btn_import_map, 2, 1)
         right_col.addWidget(grp_maps)
 
         grp_hw = QGroupBox("硬件准备（开机后按需点一次）")
@@ -442,10 +468,14 @@ class NavLauncherWindow(QMainWindow):
         btn_wp_del = QPushButton("删除点位")
         btn_wp_del.clicked.connect(self.delete_selected_waypoint)
 
+        btn_wp_last = QPushButton("恢复上次位置 (last_pose)")
+        btn_wp_last.clicked.connect(self.restore_last_pose)
+
         wp_btns.addWidget(btn_wp_add, 0, 0)
         wp_btns.addWidget(btn_wp_go, 0, 1)
         wp_btns.addWidget(btn_wp_init, 1, 0)
         wp_btns.addWidget(btn_wp_del, 1, 1)
+        wp_btns.addWidget(btn_wp_last, 2, 0, 1, 2)
         wp_layout.addLayout(wp_btns)
         right_col.addWidget(grp_wp)
 
@@ -649,6 +679,52 @@ class NavLauncherWindow(QMainWindow):
                 "background-color:#332a18; border:1px solid #d29922; border-radius:10px; padding:4px 10px; color:#d29922;"
             )
 
+        # 4. 异步刷新底盘电量与电压（不阻塞界面）
+        self._poll_battery_async()
+
+    def _poll_battery_async(self):
+        if self._battery_proc is not None and self._battery_proc.state() != QProcess.NotRunning:
+            return
+        ranger_proc = self.processes.get("ranger_base")
+        if not ranger_proc or ranger_proc.state() == QProcess.NotRunning:
+            self.lbl_battery.setText("● 电量: 未连底盘")
+            self.lbl_battery.setStyleSheet(
+                "background-color:#222936; border:1px solid #484f58; border-radius:10px; padding:4px 10px; color:#8b949e;"
+            )
+            return
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.finished.connect(lambda code, status, p=proc: self._on_battery_polled(p))
+        self._battery_proc = proc
+        proc.start("bash", ["-lc", f"{ROS_SETUP} && timeout 2 ros2 topic echo --once /battery_state"])
+
+    def _on_battery_polled(self, proc: QProcess):
+        out = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        m_pct = re.search(r"percentage:\s*([0-9.]+)", out)
+        m_vol = re.search(r"voltage:\s*([0-9.]+)", out)
+        if not m_pct and not m_vol:
+            return
+        pct = float(m_pct.group(1)) if m_pct else None
+        vol = float(m_vol.group(1)) if m_vol else None
+        if vol is not None and vol > 100.0:
+            vol = vol / 10.0  # Ranger Mini 3.0 原始字段为 0.1V 单位
+        parts = []
+        if pct is not None:
+            parts.append(f"{pct:.0f}%")
+        if vol is not None:
+            parts.append(f"{vol:.1f}V")
+        text = " ".join(parts)
+        if pct is not None and pct < 20.0:
+            self.lbl_battery.setText(f"● 低电量警告: {text}")
+            self.lbl_battery.setStyleSheet(
+                "background-color:#5c1f26; border:1px solid #f85149; border-radius:10px; padding:4px 10px; color:#ff7b72; font-weight:bold;"
+            )
+        else:
+            self.lbl_battery.setText(f"● 电量: {text}")
+            self.lbl_battery.setStyleSheet(
+                "background-color:#1b2e22; border:1px solid #3fb950; border-radius:10px; padding:4px 10px; color:#3fb950;"
+            )
+
     def toggle_service(self, key: str):
         if key in self.processes and self.processes[key].state() != QProcess.NotRunning:
             self.stop_service(key)
@@ -692,6 +768,16 @@ class NavLauncherWindow(QMainWindow):
             cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {shlex.quote(os.path.join(active_dir, 'recorded_path.json'))} --reverse"
         elif key == "tcp_bridge":
             cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 mobile_base_nav2_bridge.py --ros-args -p maps_dir:={shlex.quote(active_dir)}"
+        elif key == "pose_saver":
+            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 pose_saver.py --output {shlex.quote(os.path.join(active_dir, 'last_pose.json'))}"
+        elif key == "bag_record":
+            bags_dir = os.path.join(MAPS_DIR, "bags")
+            os.makedirs(bags_dir, exist_ok=True)
+            bag_out = os.path.join(bags_dir, f"bag_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+            cmd = (
+                f"{ROS_SETUP} && exec ros2 bag record -o {shlex.quote(bag_out)} "
+                "/scan /odom /tf /tf_static /cmd_vel /cmd_vel_nav /amcl_pose /system_state"
+            )
 
         # 清理同模块可能残留的后台孤儿进程，防止出现双 ranger_base / 多 livox 导致 TF 来回跳变
         stale_patterns = {
@@ -703,6 +789,7 @@ class NavLauncherWindow(QMainWindow):
             "path_record": "path_recorder.py",
             "path_play": "path_player.py",
             "path_play_rev": "path_player.py",
+            "pose_saver": "pose_saver.py",
         }
         pat = stale_patterns.get(key)
         if pat:
@@ -962,6 +1049,82 @@ class NavLauncherWindow(QMainWindow):
             return
         subprocess.Popen(["python3", MAP_EDITOR_SCRIPT, pgm_path])
         self.append_log("2D 地图修图", f"已打开修图工具: {pgm_path}")
+
+    def restore_last_pose(self):
+        last_file = os.path.join(self.current_map_dir(), "last_pose.json")
+        if not os.path.exists(last_file):
+            QMessageBox.information(
+                self,
+                "未找到上次位置",
+                f"当前房间 [{self.current_map_name()}] 还没有记录过 last_pose.json。\n\n请先开启「自动记录位姿 (pose_saver)」并完成一次定位，或直接用「定位到此点」/ RViz2 手动定位。",
+            )
+            return
+        try:
+            with open(last_file, "r", encoding="utf-8") as f:
+                p = json.load(f)
+            x, y, yaw = float(p["x"]), float(p["y"]), float(p["yaw"])
+        except Exception as exc:
+            QMessageBox.warning(self, "读取失败", f"last_pose.json 格式异常：{exc}")
+            return
+        cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 set_initial_pose.py --x {x:.4f} --y {y:.4f} --yaw {yaw:.4f}"
+        self._run_oneshot(f"恢复上次位置[{self.current_map_name()}]", "bash", ["-lc", cmd])
+
+    def export_current_map(self):
+        name = self.current_map_name()
+        src_dir = self.current_map_dir()
+        default_out = os.path.expanduser(f"~/{name}_map_backup.tar.gz")
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "导出当前房间数据包", default_out, "Tar.gz 压缩包 (*.tar.gz)"
+        )
+        if not out_path:
+            return
+        if not out_path.endswith(".tar.gz"):
+            out_path += ".tar.gz"
+        try:
+            with tarfile.open(out_path, "w:gz") as tar:
+                for fn in os.listdir(src_dir):
+                    full = os.path.join(src_dir, fn)
+                    if os.path.isfile(full):
+                        tar.add(full, arcname=os.path.join(name, fn))
+            self.append_log("导出房间包", f"已导出房间 [{name}] 到: {out_path}")
+            QMessageBox.information(self, "导出成功", f"房间 [{name}] 数据包已导出：\n{out_path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+
+    def import_map_archive(self):
+        in_path, _ = QFileDialog.getOpenFileName(
+            self, "选择要导入的房间数据包", os.path.expanduser("~"), "Tar.gz 压缩包 (*.tar.gz)"
+        )
+        if not in_path:
+            return
+        try:
+            with tarfile.open(in_path, "r:gz") as tar:
+                members = [m for m in tar.getmembers() if m.isfile() and ".." not in m.name and not m.name.startswith("/")]
+                if not members:
+                    raise ValueError("压缩包为空或不包含有效文件")
+                top_dirs = {m.name.split("/")[0] for m in members if "/" in m.name}
+                suggested = next(iter(top_dirs)) if len(top_dirs) == 1 else os.path.basename(in_path).replace(".tar.gz", "")
+                room_name, ok = QInputDialog.getText(self, "确认导入房间名", "导入后保存为房间名称：", text=suggested)
+                if not ok or not room_name.strip():
+                    return
+                room_name = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", room_name.strip())
+                dest_dir = os.path.join(MAPS_DIR, room_name)
+                os.makedirs(dest_dir, exist_ok=True)
+                for m in members:
+                    fname = os.path.basename(m.name)
+                    if not fname:
+                        continue
+                    src_f = tar.extractfile(m)
+                    if src_f is not None:
+                        with open(os.path.join(dest_dir, fname), "wb") as out_f:
+                            shutil.copyfileobj(src_f, out_f)
+            self._refresh_map_list(select_name=room_name)
+            self._refresh_waypoint_list()
+            self.refresh_hardware_status()
+            self.append_log("导入房间包", f"已导入到房间 [{room_name}] ({dest_dir})")
+            QMessageBox.information(self, "导入成功", f"已导入到房间 [{room_name}]！")
+        except Exception as exc:
+            QMessageBox.warning(self, "导入失败", str(exc))
 
     def build_topology(self):
         cur_dir = self.current_map_dir()
