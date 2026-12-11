@@ -33,6 +33,7 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -160,6 +161,31 @@ QListWidget::item:selected {
     background-color: #263042;
     color: #ffffff;
 }
+QTabWidget::pane {
+    border: 1px solid #2d3545;
+    border-radius: 6px;
+    background-color: #181c24;
+    padding: 6px;
+}
+QTabBar::tab {
+    background-color: #222936;
+    color: #8b949e;
+    border: 1px solid #2d3545;
+    border-bottom: none;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    padding: 7px 14px;
+    margin-right: 3px;
+    font-weight: bold;
+}
+QTabBar::tab:selected {
+    background-color: #263042;
+    color: #8ab4f8;
+    border-color: #58a6ff;
+}
+QTabBar::tab:hover {
+    color: #e6edf3;
+}
 """
 
 
@@ -272,98 +298,126 @@ class NavLauncherWindow(QMainWindow):
         mid = QHBoxLayout()
         mid.setSpacing(12)
 
-        # 左侧：常驻 ROS 2 服务
-        grp_services = QGroupBox("核心模块（点击启动 / 停止）")
-        svc_layout = QVBoxLayout(grp_services)
-        svc_layout.setSpacing(6)
+        # 左侧：按功能分类的常驻 ROS 2 服务标签页
+        grp_services = QGroupBox("核心模块（按功能分类，点击启动 / 停止）")
+        svc_outer = QVBoxLayout(grp_services)
+        svc_outer.setSpacing(6)
 
         livox_cfg = f"{WS_ROOT}/ros2_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID360s_config.json"
-        services = [
+        categorized_services = [
             (
-                "livox_msg",
-                "Livox 雷达驱动 (建图用)",
-                "发布 CustomMsg，供 FAST-LIO2 3D 建图使用",
-                f"{ROS_SETUP} && exec ros2 launch livox_ros_driver2 msg_MID360s_launch.py",
+                "基础硬件",
+                [
+                    (
+                        "livox_nav",
+                        "Livox 雷达驱动 (Nav2 导航用)",
+                        "发布 PointCloud2 (/livox/lidar)，供 Nav2 避障与定位使用",
+                        (
+                            f"{ROS_SETUP} && exec ros2 run livox_ros_driver2 livox_ros_driver2_node "
+                            f"--ros-args -p xfer_format:=0 -p multi_topic:=0 -p data_src:=0 "
+                            f"-p publish_freq:=10.0 -p output_data_type:=0 -p frame_id:=livox_frame "
+                            f"-p user_config_path:={livox_cfg}"
+                        ),
+                    ),
+                    (
+                        "livox_msg",
+                        "Livox 雷达驱动 (建图用)",
+                        "发布 CustomMsg，供 FAST-LIO2 3D 建图使用",
+                        f"{ROS_SETUP} && exec ros2 launch livox_ros_driver2 msg_MID360s_launch.py",
+                    ),
+                    (
+                        "ranger_base",
+                        "Ranger Mini 3.0 底盘驱动",
+                        "连接 can0，发布 /odom 与 odom->base_link TF，订阅 /cmd_vel",
+                        f"{ROS_SETUP} && exec ros2 launch ranger_bringup ranger_mini_v3.launch.py publish_odom_tf:=true",
+                    ),
+                    (
+                        "arbiter",
+                        "速度安全仲裁 (cmd_vel_arbiter)",
+                        "优先级 safety > teleop > nav，超时自动归零并支持软件急停",
+                        f"{ROS_SETUP} && exec ros2 run ranger_nav2 cmd_vel_arbiter.py",
+                    ),
+                ],
             ),
             (
-                "livox_nav",
-                "Livox 雷达驱动 (Nav2 导航用)",
-                "发布 PointCloud2 (/livox/lidar)，供 Nav2 避障与定位使用",
-                (
-                    f"{ROS_SETUP} && exec ros2 run livox_ros_driver2 livox_ros_driver2_node "
-                    f"--ros-args -p xfer_format:=0 -p multi_topic:=0 -p data_src:=0 "
-                    f"-p publish_freq:=10.0 -p output_data_type:=0 -p frame_id:=livox_frame "
-                    f"-p user_config_path:={livox_cfg}"
-                ),
+                "建图与导航",
+                [
+                    (
+                        "fast_lio",
+                        "FAST-LIO2 3D 建图 + RViz2",
+                        "实时 3D SLAM 建图（需先启动「Livox 雷达驱动 (建图用)」）",
+                        f"{ROS_SETUP} && exec ros2 launch fast_lio mapping.launch.py config_file:=mid360.yaml",
+                    ),
+                    (
+                        "nav2",
+                        "Nav2 自主导航 + RViz2",
+                        f"加载当前房间 2D 地图并打开 RViz2 导航界面（需先启底盘 + Nav2 雷达）",
+                        f"{ROS_SETUP} && exec ros2 launch ranger_nav2 nav2_bringup.launch.py map:={MAP_YAML} cloud_topic:=/livox/lidar use_rviz:=true",
+                    ),
+                    (
+                        "pose_saver",
+                        "自动记录位姿 (pose_saver)",
+                        "每 3 秒自动保存 /amcl_pose 到当前房间，便于下次一键恢复位置",
+                        f"{ROS_SETUP} && exec ros2 run ranger_nav2 pose_saver.py",
+                    ),
+                ],
             ),
             (
-                "ranger_base",
-                "Ranger Mini 3.0 底盘驱动",
-                "连接 can0，发布 /odom 与 odom->base_link TF，订阅 /cmd_vel",
-                f"{ROS_SETUP} && exec ros2 launch ranger_bringup ranger_mini_v3.launch.py publish_odom_tf:=true",
+                "自定义轨迹",
+                [
+                    (
+                        "path_record",
+                        "轨迹录制 (自动每 0.3m 记点)",
+                        "启动后遥控车走一遍，点击停止自动保存到当前房间目录",
+                        f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_recorder.py --output {MAPS_DIR}/recorded_path.json",
+                    ),
+                    (
+                        "path_play",
+                        "轨迹回放 (沿录制轨迹巡航)",
+                        "让 Nav2 平滑重走刚录制的轨迹（自带实时激光避障，随时可点停止）",
+                        f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {MAPS_DIR}/recorded_path.json",
+                    ),
+                    (
+                        "path_play_rev",
+                        "轨迹反向回放 (原路返回)",
+                        "沿录制轨迹倒序返回起点（自带实时激光避障）",
+                        f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {MAPS_DIR}/recorded_path.json --reverse",
+                    ),
+                ],
             ),
             (
-                "fast_lio",
-                "FAST-LIO2 3D 建图 + RViz2",
-                "实时 3D SLAM 建图（需先启动「Livox 雷达驱动 (建图用)」）",
-                f"{ROS_SETUP} && exec ros2 launch fast_lio mapping.launch.py config_file:=mid360.yaml",
-            ),
-            (
-                "nav2",
-                "Nav2 自主导航 + RViz2",
-                f"加载 {MAP_YAML} 并自动打开 RViz2 导航界面（需先启底盘 + Nav2 雷达）",
-                f"{ROS_SETUP} && exec ros2 launch ranger_nav2 nav2_bringup.launch.py map:={MAP_YAML} cloud_topic:=/livox/lidar use_rviz:=true",
-            ),
-            (
-                "arbiter",
-                "速度安全仲裁 (cmd_vel_arbiter)",
-                "优先级 safety > teleop > nav，超时自动归零并支持软件急停",
-                f"{ROS_SETUP} && exec ros2 run ranger_nav2 cmd_vel_arbiter.py",
-            ),
-            (
-                "path_record",
-                "轨迹录制 (自动每 0.3m 记点)",
-                "启动后遥控车走一遍，点击停止自动保存到 ~/maps/recorded_path.json",
-                f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_recorder.py --output {MAPS_DIR}/recorded_path.json",
-            ),
-            (
-                "path_play",
-                "轨迹回放 (沿录制轨迹巡航)",
-                "让 Nav2 平滑重走刚录制的轨迹（自带实时激光避障，随时可点停止）",
-                f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {MAPS_DIR}/recorded_path.json",
-            ),
-            (
-                "path_play_rev",
-                "轨迹反向回放 (原路返回)",
-                "沿录制轨迹倒序返回起点（自带实时激光避障）",
-                f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {MAPS_DIR}/recorded_path.json --reverse",
-            ),
-            (
-                "pose_saver",
-                "自动记录位姿 (pose_saver)",
-                "每 3 秒自动保存 /amcl_pose 到当前房间，便于下次一键恢复位置",
-                f"{ROS_SETUP} && exec ros2 run ranger_nav2 pose_saver.py",
-            ),
-            (
-                "bag_record",
-                "录制调试包 (ros2 bag)",
-                "一键录下 /scan /odom /tf /cmd_vel /amcl_pose 到 ~/maps/bags/ 便于排错",
-                f"{ROS_SETUP} && exec ros2 bag record /scan /odom /tf /tf_static /cmd_vel /cmd_vel_nav /amcl_pose /system_state",
-            ),
-            (
-                "tcp_bridge",
-                "TCP 桥接与拓扑导航 (端口 12345)",
-                "提供 TCP JSON 接口 (0.5s 心跳 + 拓扑最短路 + 相对微调)",
-                f"{ROS_SETUP} && exec ros2 run ranger_nav2 mobile_base_nav2_bridge.py",
+                "调试与接口",
+                [
+                    (
+                        "bag_record",
+                        "录制调试包 (ros2 bag)",
+                        "一键录下 /scan /odom /tf /cmd_vel /amcl_pose 到 ~/maps/bags/ 便于排错",
+                        f"{ROS_SETUP} && exec ros2 bag record /scan /odom /tf /tf_static /cmd_vel /cmd_vel_nav /amcl_pose /system_state",
+                    ),
+                    (
+                        "tcp_bridge",
+                        "TCP 桥接与拓扑导航 (端口 12345)",
+                        "提供 TCP JSON 接口 (0.5s 心跳 + 拓扑最短路 + 相对微调)",
+                        f"{ROS_SETUP} && exec ros2 run ranger_nav2 mobile_base_nav2_bridge.py",
+                    ),
+                ],
             ),
         ]
 
-        for key, title, desc, cmd in services:
-            row = ServiceRow(key, title, desc, cmd, self.toggle_service)
-            self.service_rows[key] = row
-            svc_layout.addWidget(row)
+        self.service_tabs = QTabWidget()
+        for tab_name, items in categorized_services:
+            tab_page = QWidget()
+            tab_layout = QVBoxLayout(tab_page)
+            tab_layout.setContentsMargins(6, 8, 6, 8)
+            tab_layout.setSpacing(8)
+            for key, title, desc, cmd in items:
+                row = ServiceRow(key, title, desc, cmd, self.toggle_service)
+                self.service_rows[key] = row
+                tab_layout.addWidget(row)
+            tab_layout.addStretch(1)
+            self.service_tabs.addTab(tab_page, tab_name)
 
-        svc_layout.addStretch(1)
+        svc_outer.addWidget(self.service_tabs)
         mid.addWidget(grp_services, 3)
 
         # 右侧：多房间地图管理 + 硬件初始化 + 快捷工具
