@@ -16,7 +16,7 @@ import tarfile
 from datetime import datetime
 
 from PyQt5.QtCore import QEasingCurve, QPointF, QProcess, QPropertyAnimation, QTimer, Qt, pyqtProperty
-from PyQt5.QtGui import QColor, QPainter, QPainterPath, QTextCursor
+from PyQt5.QtGui import QColor, QFont, QFontDatabase, QPainter, QPainterPath, QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
     QComboBox,
@@ -62,13 +62,13 @@ LIGHT_STYLE = """
 QWidget {
     background: #F5F7FA;
     color: #182230;
-    font-family: "Noto Sans CJK SC", "Microsoft YaHei", "Ubuntu", sans-serif;
-    font-size: 14px;
+    font-family: "ZCOOL KuaiLe", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    font-size: 15px;
 }
 QLabel#pageTitle {
     color: #101828;
-    font-size: 22px;
-    font-weight: 700;
+    font-size: 24px;
+    font-weight: 400;
 }
 QLabel#subTitle {
     color: #667085;
@@ -1544,7 +1544,17 @@ class NavLauncherWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    app.setStyleSheet(LIGHT_STYLE)
+    # 加载随工程自带的「站酷快乐体」圆润卡通中文字体（免系统安装，跨电脑生效）
+    font_path = os.path.join(WS_ROOT, "assets", "fonts", "ZCOOLKuaiLe-Regular.ttf")
+    style = LIGHT_STYLE
+    if os.path.exists(font_path):
+        fid = QFontDatabase.addApplicationFont(font_path)
+        families = QFontDatabase.applicationFontFamilies(fid)
+        if families:
+            fam = families[0]
+            app.setFont(QFont(fam, 11))
+            style = style.replace('"ZCOOL KuaiLe"', f'"{fam}"')
+    app.setStyleSheet(style)
     win = NavLauncherWindow()
     win.show()
     sys.exit(app.exec_())
