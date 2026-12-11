@@ -16,7 +16,7 @@ import tarfile
 from datetime import datetime
 
 from PyQt5.QtCore import QProcess, QTimer, Qt
-from PyQt5.QtGui import QTextCursor
+from PyQt5.QtGui import QColor, QPainter, QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
     QComboBox,
@@ -212,6 +212,143 @@ QTabBar::tab:hover {
 """
 
 
+class PixelMascotStrip(QWidget):
+    """底部像素风卡通小队条：像素小车机器人 + 像素小宠 + 仙人掌，支持眨眼、巡逻与点击互动。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(44)
+        self.tick = 0
+        self.robot_x = 70.0
+        self.robot_dir = 1.0
+        self.patrolling = False
+        self.estop = False
+        self.low_battery = False
+        self.jump_ticks = 0
+
+        self.anim_timer = QTimer(self)
+        self.anim_timer.timeout.connect(self._step)
+        self.anim_timer.start(140)
+
+    def set_state(self, *, patrolling: bool, estop: bool, low_battery: bool):
+        self.patrolling = patrolling
+        self.estop = estop
+        self.low_battery = low_battery
+
+    def mousePressEvent(self, event):
+        self.jump_ticks = 6
+        self.update()
+
+    def _step(self):
+        self.tick += 1
+        if self.jump_ticks > 0:
+            self.jump_ticks -= 1
+        if self.patrolling and not self.estop:
+            max_x = max(160.0, self.width() - 250.0)
+            self.robot_x += self.robot_dir * 4.5
+            if self.robot_x >= max_x:
+                self.robot_x = max_x
+                self.robot_dir = -1.0
+            elif self.robot_x <= 24.0:
+                self.robot_x = 24.0
+                self.robot_dir = 1.0
+        self.update()
+
+    def _px(self, p: QPainter, x: int, y: int, w: int, h: int, color: str, s: int = 3):
+        p.fillRect(x, y, w * s, h * s, QColor(color))
+
+    def _draw_ranger_bot(self, p: QPainter, x: int, y: int):
+        s = 3
+        bob = -2 if (self.tick % 4 == 0 and self.patrolling and not self.estop) else 0
+        jump = -6 if self.jump_ticks > 0 else 0
+        by = y + bob + jump
+        # 顶上迷你 Mid-360s 雷达
+        self._px(p, x + 3 * s, by - 2 * s, 4, 2, "#3B82F6", s)
+        scan_col = "#38BDF8" if (self.tick % 2 == 0) else "#93C5FD"
+        self._px(p, x + 4 * s, by - 2 * s, 2, 1, scan_col, s)
+        # 车身
+        self._px(p, x + 1 * s, by, 8, 5, "#4F7DF3", s)
+        self._px(p, x + 2 * s, by + 1 * s, 6, 3, "#DBEAFE", s)
+        # 眼睛（会眨眼）
+        if self.tick % 16 != 0:
+            self._px(p, x + 3 * s, by + 2 * s, 1, 1, "#1E293B", s)
+            self._px(p, x + 6 * s, by + 2 * s, 1, 1, "#1E293B", s)
+        else:
+            self._px(p, x + 3 * s, by + 2 * s, 1, 1, "#60A5FA", s)
+            self._px(p, x + 6 * s, by + 2 * s, 1, 1, "#60A5FA", s)
+        # 四个像素小轮子
+        wc = "#334155" if (self.tick % 2 == 0 or not self.patrolling) else "#475569"
+        self._px(p, x + 1 * s, by + 5 * s, 2, 2, wc, s)
+        self._px(p, x + 7 * s, by + 5 * s, 2, 2, wc, s)
+        # 状态气泡（急停 ! / 低电量 闪电 / 点击 爱心）
+        if self.estop:
+            self._px(p, x + 9 * s, by - 3 * s, 1, 3, "#EF4444", s)
+            self._px(p, x + 9 * s, by + 1 * s, 1, 1, "#EF4444", s)
+        elif self.low_battery:
+            self._px(p, x + 9 * s, by - 3 * s, 2, 1, "#F59E0B", s)
+            self._px(p, x + 8 * s, by - 2 * s, 2, 1, "#F59E0B", s)
+            self._px(p, x + 9 * s, by - 1 * s, 1, 2, "#F59E0B", s)
+        elif self.jump_ticks > 0:
+            self._px(p, x + 9 * s, by - 2 * s, 1, 1, "#F43F5E", s)
+            self._px(p, x + 11 * s, by - 2 * s, 1, 1, "#F43F5E", s)
+            self._px(p, x + 9 * s, by - 1 * s, 3, 1, "#F43F5E", s)
+            self._px(p, x + 10 * s, by, 1, 1, "#F43F5E", s)
+
+    def _draw_pet(self, p: QPainter, x: int, y: int, body: str, ear: str, sleep: bool = False):
+        s = 3
+        hop = -4 if (self.jump_ticks > 0) else (-2 if (not sleep and self.tick % 12 == 0) else 0)
+        by = y + hop
+        # 小耳朵
+        self._px(p, x + 1 * s, by - 1 * s, 1, 1, ear, s)
+        self._px(p, x + 6 * s, by - 1 * s, 1, 1, ear, s)
+        # 身体
+        self._px(p, x + 1 * s, by, 6, 5, body, s)
+        # 眼睛
+        if sleep:
+            self._px(p, x + 2 * s, by + 2 * s, 1, 1, "#64748B", s)
+            self._px(p, x + 5 * s, by + 2 * s, 1, 1, "#64748B", s)
+            # 漂浮 Zzz
+            dz = (self.tick % 4) * 2
+            self._px(p, x + 6 * s, by - 3 * s - dz, 2, 1, "#94A3B8", 2)
+            self._px(p, x + 7 * s, by - 2 * s - dz, 1, 1, "#94A3B8", 2)
+            self._px(p, x + 6 * s, by - 1 * s - dz, 2, 1, "#94A3B8", 2)
+        else:
+            if self.tick % 18 != 0:
+                self._px(p, x + 2 * s, by + 2 * s, 1, 1, "#1E293B", s)
+                self._px(p, x + 5 * s, by + 2 * s, 1, 1, "#1E293B", s)
+        # 小脚
+        self._px(p, x + 2 * s, by + 5 * s, 1, 1, ear, s)
+        self._px(p, x + 5 * s, by + 5 * s, 1, 1, ear, s)
+
+    def _draw_cactus(self, p: QPainter, x: int, y: int):
+        s = 3
+        self._px(p, x + 2 * s, y, 2, 6, "#2E7D32", s)
+        self._px(p, x, y + 2 * s, 2, 1, "#2E7D32", s)
+        self._px(p, x, y + 1 * s, 1, 2, "#2E7D32", s)
+        self._px(p, x + 4 * s, y + 3 * s, 2, 1, "#2E7D32", s)
+        self._px(p, x + 5 * s, y + 2 * s, 1, 2, "#2E7D32", s)
+        self._px(p, x + 2 * s, y - 1 * s, 1, 1, "#F43F5E", s)  # 顶部小红花
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        w = self.width()
+        # 淡蓝微坡地平线
+        p.fillRect(0, 38, w, 6, QColor("#E0ECFF"))
+        p.fillRect(0, 36, w, 2, QColor("#C7DDFF"))
+
+        base_y = 18
+        # 巡逻小车机器人
+        self._draw_ranger_bot(p, int(self.robot_x), base_y)
+        # 右侧三只像素小宠（白紫打盹宠 + 橙色方宠 + 紫色小猫）
+        rx = max(260, w - 210)
+        self._draw_pet(p, rx, base_y + 2, "#CBD5E1", "#94A3B8", sleep=True)
+        self._draw_pet(p, rx + 42, base_y + 2, "#D97757", "#B45339", sleep=False)
+        self._draw_pet(p, rx + 84, base_y + 2, "#8B74D6", "#6D56B8", sleep=False)
+        # 最右小仙人掌
+        self._draw_cactus(p, w - 42, base_y)
+        p.end()
+
+
 class NavLauncherWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -332,6 +469,10 @@ class NavLauncherWindow(QMainWindow):
         self.tabs.addTab(self._build_mapping_page(), "地图构建")
         self.tabs.addTab(self._build_tools_page(), "设备与调试")
         root.addWidget(self.tabs, 1)
+
+        # 像素卡通小队互动装饰条
+        self.mascot_strip = PixelMascotStrip(self)
+        root.addWidget(self.mascot_strip)
 
         # 底部状态条 + 全部停止
         footer = QHBoxLayout()
@@ -753,6 +894,12 @@ class NavLauncherWindow(QMainWindow):
             self._set_chip_style(self.lbl_map, f"{name} 未转2D", "warn")
 
         self._poll_battery_async()
+        patrolling = any(
+            k in self.processes and self.processes[k].state() != QProcess.NotRunning
+            for k in ("nav2", "fast_lio", "path_play", "path_play_rev")
+        )
+        low_bat = "低电量" in self.lbl_battery.text()
+        self.mascot_strip.set_state(patrolling=patrolling, estop=self.estop_active, low_battery=low_bat)
 
     def _poll_battery_async(self):
         if self._battery_proc is not None and self._battery_proc.state() != QProcess.NotRunning:
