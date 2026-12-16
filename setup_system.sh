@@ -9,7 +9,7 @@ sudo apt install -y \
   curl gnupg lsb-release software-properties-common \
   cmake build-essential git pkg-config can-utils \
   libasio-dev libboost-all-dev libeigen3-dev libpcl-dev \
-  libapr1-dev python3-dev python3-numpy
+  libapr1-dev python3-dev python3-numpy python3-yaml python3-pyqt5 openssl iproute2 iputils-ping
 
 sudo add-apt-repository -y universe || true
 

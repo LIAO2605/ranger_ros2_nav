@@ -13,6 +13,8 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
+import time
 from datetime import datetime
 
 from PyQt5.QtCore import QEasingCurve, QPointF, QProcess, QPropertyAnimation, QTimer, Qt, pyqtProperty
@@ -40,6 +42,13 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from pathlib import Path
+from live_map import LiveMapPage
+from patrol import Patrol
+from map_rules import RulesPage
+from console_center import Center, preferences
+from console_common import save
+
 WS_ROOT = os.path.dirname(os.path.abspath(__file__))
 GPU_ENV = (
     "if command -v nvidia-smi >/dev/null 2>&1; then "
@@ -49,13 +58,16 @@ GPU_ENV = (
 ROS_SETUP = (
     f"{GPU_ENV}"
     "source /opt/ros/humble/setup.bash && "
-    f"source {WS_ROOT}/ros2_ws/install/setup.bash"
+    f"source {shlex.quote(WS_ROOT)}/ros2_ws/install/setup.bash"
 )
 PCD_PATH = f"{WS_ROOT}/ros2_ws/src/FAST_LIO_ROS2/PCD/scans.pcd"
 PCD2PGM_SCRIPT = f"{WS_ROOT}/ros2_ws/scripts/pcd2pgm.py"
 TOPOLOGY_SCRIPT = f"{WS_ROOT}/ros2_ws/scripts/build_topology.py"
 MAP_EDITOR_SCRIPT = f"{WS_ROOT}/map_editor_ui.py"
 MAPS_DIR = os.path.expanduser("~/maps")
+BASE_LAUNCH = f"{WS_ROOT}/ros2_ws/src/ranger_ros2/ranger_bringup/launch/ranger_mini_v3.launch.py"
+ARBITER_OUTPUT = "/cmd_vel/arbitrated"
+ROOM_SERVICES = {"nav2", "fast_lio", "pose_saver", "path_record", "path_play", "path_play_rev", "tcp_bridge"}
 
 
 LIGHT_STYLE = """
@@ -167,6 +179,28 @@ QComboBox QAbstractItemView {
     color: #182230;
     selection-background-color: #EEF4FF;
     selection-color: #175CD3;
+}
+QPushButton:disabled, QComboBox:disabled {
+    color: #7B8799;
+    background: #EFF2F6;
+    border-color: #DDE3EB;
+}
+QLineEdit, QSpinBox, QDoubleSpinBox, QTimeEdit {
+    background: #FFFFFF;
+    border: 1px solid #CDD5DF;
+    border-radius: 6px;
+    padding: 2px 8px;
+}
+QProgressBar {
+    border: 1px solid #dce5f1;
+    border-radius: 5px;
+    text-align: center;
+    background: #f0f5fb;
+    min-height: 21px;
+}
+QProgressBar::chunk {
+    background: #91c3ff;
+    border-radius: 5px;
 }
 QListWidget {
     background: #FFFFFF;
@@ -592,17 +626,39 @@ class NavLauncherWindow(QMainWindow):
         self.processes: dict[str, QProcess] = {}
         self.service_buttons: dict[str, tuple[QPushButton, str, str]] = {}
         self.oneshot_procs: list[QProcess] = []
-        self._battery_proc: QProcess | None = None
-        self.estop_active = False
+        self._probes: dict[str, QProcess] = {}
+        self._room_jobs: dict[QProcess, str] = {}
+        self._active_room = None
+        self.estop_active: bool | None = None
+        self._estop_proc = QProcess(self)
+        self._estop_id = 0
+        self._estop_target: bool | None = None
+        self._estop_ack = False
+        self._estop_stamp = 0.0
+        self._arbiter_routed = False
+        self._arbiter_source = ""
+        self._arbiter_free_stamp = 0.0
+        self._base_lost_during_nav = False
+        self._base_present = False
+        self._pending_start = set()
+        self._start_timeout = QTimer(self)
+        self._start_timeout.setSingleShot(True)
+        self._start_timeout.timeout.connect(lambda: self._cancel_starts(
+            "等待安全仲裁超时，已取消启动。请检查仲裁进程、速度话题和急停服务。"))
 
+        self.console_dir = Path(MAPS_DIR)/".console"
+        self.cfg = preferences(self.console_dir)
         self._init_service_specs()
         self._build_ui()
         self._refresh_map_list()
-        self._refresh_waypoint_list()
         self._start_status_timer()
+        self._init_estop()
 
     def _init_service_specs(self):
-        livox_cfg = f"{WS_ROOT}/ros2_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID360s_config.json"
+        self.lidar_config = Path(WS_ROOT)/"ros2_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID360s_config.json"
+        livox_cfg = shlex.quote(str(self.console_dir/"livox.json"))
+        zone_file = shlex.quote(os.path.join(MAPS_DIR, "current", "zones.json"))
+        can = shlex.quote(self.cfg["can"])
         self.service_cmds: dict[str, str] = {
             "livox_nav": (
                 f"{ROS_SETUP} && exec ros2 run livox_ros_driver2 livox_ros_driver2_node "
@@ -610,9 +666,13 @@ class NavLauncherWindow(QMainWindow):
                 f"-p publish_freq:=10.0 -p output_data_type:=0 -p frame_id:=livox_frame "
                 f"-p user_config_path:={livox_cfg}"
             ),
-            "livox_msg": f"{ROS_SETUP} && exec ros2 launch livox_ros_driver2 msg_MID360s_launch.py",
-            "ranger_base": f"{ROS_SETUP} && exec ros2 launch ranger_bringup ranger_mini_v3.launch.py publish_odom_tf:=true",
-            "arbiter": f"{ROS_SETUP} && exec ros2 run ranger_nav2 cmd_vel_arbiter.py",
+            "ranger_base": f"{ROS_SETUP} && exec ros2 launch {shlex.quote(BASE_LAUNCH)} port_name:={can} publish_odom_tf:=true cmd_vel_topic:={ARBITER_OUTPUT}",
+            "arbiter": (
+                f"{ROS_SETUP} && exec flock -n -F "
+                '"${XDG_RUNTIME_DIR:-$HOME}/.ranger-arbiter-${ROS_DOMAIN_ID:-0}.lock" '
+                "ros2 run ranger_nav2 cmd_vel_arbiter.py "
+                f"--ros-args -p zones_file:={zone_file} -p output_topic:={ARBITER_OUTPUT} -r /cmd_vel_nav:=/cmd_vel"
+            ),
             "fast_lio": f"{ROS_SETUP} && exec ros2 launch fast_lio mapping.launch.py config_file:=mid360.yaml",
             "nav2": "",
             "pose_saver": "",
@@ -622,6 +682,8 @@ class NavLauncherWindow(QMainWindow):
             "bag_record": "",
             "tcp_bridge": "",
         }
+
+        self.service_cmds["livox_msg"] = self.service_cmds["livox_nav"].replace("xfer_format:=0", "xfer_format:=1")
 
     def _make_chip(self, text: str) -> QLabel:
         lbl = QLabel(text)
@@ -684,32 +746,49 @@ class NavLauncherWindow(QMainWindow):
         # 房间切换条（全局可见，随时知道当前在哪个房间）
         room_bar = QHBoxLayout()
         room_bar.setSpacing(10)
-        lbl_room = QLabel("当前房间 / 地图：")
-        lbl_room.setStyleSheet("font-weight: 600; color: #344054;")
+        self.lbl_room = QLabel("当前房间 / 地图：")
+        self.lbl_room.setStyleSheet("font-weight: 600; color: #344054;")
         self.map_combo = QComboBox()
         self.map_combo.setMinimumWidth(260)
         self.map_combo.currentIndexChanged.connect(self._on_map_changed)
 
         btn_refresh = AnimatedButton("刷新状态")
         btn_refresh.clicked.connect(self.refresh_hardware_status)
+        btn_refresh.clicked.connect(self._start_estop_client)
 
         self.btn_estop = AnimatedButton("软件急停")
         self.btn_estop.setProperty("danger", True)
-        self.btn_estop.clicked.connect(self.toggle_estop)
+        self.btn_estop.clicked.connect(lambda: self.request_estop(True))
+        self.lbl_estop = self._make_chip("")
+        self.btn_release = AnimatedButton("解除急停")
+        self.btn_release.clicked.connect(self.confirm_release)
 
-        room_bar.addWidget(lbl_room)
+        room_bar.addWidget(self.lbl_room)
         room_bar.addWidget(self.map_combo)
         room_bar.addStretch(1)
         room_bar.addWidget(btn_refresh)
+        room_bar.addWidget(self.lbl_estop)
+        room_bar.addWidget(self.btn_release)
         room_bar.addWidget(self.btn_estop)
         root.addLayout(room_bar)
 
         # 主功能标签页（按作业流程分页）
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_nav_page(), "导航作业")
+        self.live_map = LiveMapPage(self._navigation_blocked)
+        self.live_map.log.connect(lambda message: self.append_log("实时地图", message))
+        self.tabs.addTab(self.live_map, "实时地图")
+        self.patrol = Patrol(self)
+        self.tabs.addTab(self.patrol, "多点巡航")
+        self.live_map.cancel.clicked.disconnect()
+        self.live_map.cancel.clicked.connect(self._cancel_navigation)
         self.tabs.addTab(self._build_points_page(), "点位管理")
         self.tabs.addTab(self._build_mapping_page(), "地图构建")
+        self.rules = RulesPage(self)
+        self.tabs.addTab(self.rules, "地图区域")
         self.tabs.addTab(self._build_tools_page(), "设备与调试")
+        self.center = Center(self)
+        self.tabs.addTab(self.center, "系统中心")
         root.addWidget(self.tabs, 1)
 
         # 像素卡通小队互动装饰条
@@ -743,7 +822,9 @@ class NavLauncherWindow(QMainWindow):
         g1.setSpacing(10)
         g1.addWidget(self._make_service_btn("livox_nav", "启动导航雷达", "导航雷达 运行中"), 0, 0)
         g1.addWidget(self._make_service_btn("ranger_base", "启动底盘驱动", "底盘驱动 运行中"), 0, 1)
-        g1.addWidget(self._make_service_btn("arbiter", "启动安全仲裁", "安全仲裁 运行中"), 0, 2)
+        arbiter = self._make_service_btn("arbiter", "安全仲裁（自动启动）", "安全仲裁 运行中")
+        arbiter.setToolTip("启动底盘或 Nav2 时自动启动，也可单独启动。")
+        g1.addWidget(arbiter, 0, 2)
         g1.addWidget(self._make_service_btn("nav2", "启动 Nav2 + RViz2", "Nav2 运行中 (点击停止)", primary=True), 0, 3)
         layout.addWidget(grp_prep)
 
@@ -783,6 +864,25 @@ class NavLauncherWindow(QMainWindow):
 
         layout.addStretch(1)
         return page
+
+    def _cancel_navigation(self):
+        if self.patrol.active:
+            self.patrol.stop()
+        else:
+            self.live_map.cancel_goal()
+
+    def _navigation_blocked(self):
+        if not self._running("nav2"):
+            return "等待 Nav2 启动"
+        if self.center.docking or self.center.charging:
+            return "正在对接或充电，请先核实桩状态"
+        if self._estop_target is not None or self.estop_active is not False:
+            return "仲裁锁定或状态未知"
+        if not self._arbiter_ready():
+            return "等待安全仲裁反馈和速度话题就绪"
+        if self._running("path_play") or self._running("path_play_rev"):
+            return "轨迹回放中"
+        return ""
 
     def _build_points_page(self) -> QWidget:
         page = QWidget()
@@ -851,6 +951,7 @@ class NavLauncherWindow(QMainWindow):
         btn_del.setProperty("danger", True)
         btn_del.clicked.connect(self.delete_current_map)
 
+        self.room_controls = (self.map_combo, btn_new, btn_del, btn_import)
         r1.addWidget(btn_new)
         r1.addWidget(btn_export)
         r1.addWidget(btn_import)
@@ -880,6 +981,7 @@ class NavLauncherWindow(QMainWindow):
         btn_edit = AnimatedButton("打开 2D 地图修图工具 (去噪 / 画禁行区)")
         btn_edit.clicked.connect(self.open_map_editor)
 
+        self.map_edit_controls = (btn_pcd2pgm, btn_edit)
         r3.addWidget(btn_pcd2pgm)
         r3.addWidget(btn_edit)
         r3.addStretch(1)
@@ -897,11 +999,11 @@ class NavLauncherWindow(QMainWindow):
         grp_hw = QGroupBox("硬件准备与外设")
         g1 = QHBoxLayout(grp_hw)
         g1.setSpacing(10)
-        btn_can = AnimatedButton("激活底盘 CAN (can0)")
+        btn_can = AnimatedButton("激活底盘 CAN")
         btn_can.setProperty("primary", True)
         btn_can.clicked.connect(self.bringup_can0)
 
-        btn_net = AnimatedButton("激活雷达网口 (enp2s0)")
+        btn_net = AnimatedButton("激活雷达网口")
         btn_net.clicked.connect(self.bringup_lidar_net)
 
         btn_state = AnimatedButton("查看底盘状态")
@@ -949,22 +1051,51 @@ class NavLauncherWindow(QMainWindow):
     def current_map_yaml(self) -> str:
         return os.path.join(self.current_map_dir(), "map.yaml")
 
-    def _update_active_symlink(self):
-        os.makedirs(MAPS_DIR, exist_ok=True)
-        link_path = os.path.join(MAPS_DIR, "current")
-        target = self.current_map_dir()
-        if os.path.abspath(target) == os.path.abspath(link_path):
-            return
-        try:
-            if os.path.islink(link_path) or os.path.exists(link_path):
-                os.unlink(link_path)
-            os.symlink(target, link_path)
-        except OSError:
-            pass
+    def _sync_room_controls(self):
+        busy = [self.service_buttons[k][2] for k in sorted(ROOM_SERVICES) if self._running(k)]
+        if "nav2" in self._pending_start:
+            busy.append("Nav2 等待安全仲裁")
+        busy.extend(self._room_jobs.values())
+        hint = "切换前请先结束：" + "、".join(busy) if busy else ""
+        self.lbl_room.setText("房间已锁定：" if busy else "当前房间 / 地图：")
+        self.lbl_room.setToolTip(hint)
+        for widget in self.room_controls:
+            widget.setEnabled(not busy)
+            widget.setToolTip(hint)
+        editing = any(p.property("map_edit") for p in self._room_jobs)
+        can_edit = not editing and not self._running("nav2") and "nav2" not in self._pending_start
+        for widget in self.map_edit_controls:
+            widget.setEnabled(can_edit)
+        self.rules.setEnabled(can_edit)
+        self.service_buttons["nav2"][0].setEnabled(not editing)
+        return not busy
 
-    def _refresh_map_list(self, select_name: str | None = None):
+    def _update_active_symlink(self) -> bool:
+        link = os.path.join(MAPS_DIR, "current")
+        target = self.current_map_dir()
+        try:
+            if os.path.islink(link) and os.path.realpath(link) == target:
+                return True
+            if os.path.lexists(link) and not os.path.islink(link):
+                raise OSError(f"{link} 不是软链接，已保留原文件")
+            with tempfile.TemporaryDirectory(dir=MAPS_DIR, prefix=".switch-") as tmp:
+                new_link = os.path.join(tmp, "current")
+                os.symlink(target, new_link)
+                os.replace(new_link, link)
+            return True
+        except OSError as exc:
+            self.append_log("地图", f"更新 current 失败：{exc}")
+            return False
+
+    def _refresh_map_list(self, select_name: str | None = None) -> bool:
+        if not self._sync_room_controls():
+            return False
         os.makedirs(MAPS_DIR, exist_ok=True)
-        prev = select_name or self.map_combo.currentData()
+        prev = select_name or self._active_room
+        link = os.path.join(MAPS_DIR, "current")
+        if prev is None and os.path.islink(link):
+            target = os.path.realpath(link)
+            prev = "default" if target == MAPS_DIR else os.path.basename(target)
         self.map_combo.blockSignals(True)
         self.map_combo.clear()
 
@@ -973,10 +1104,10 @@ class NavLauncherWindow(QMainWindow):
             entries.append(("default (默认地图) · 已就绪", "default"))
 
         for item in sorted(os.listdir(MAPS_DIR)):
-            if item in ("current", "bags"):
+            if item in ("current", "bags", ".console") or item.startswith(".switch-"):
                 continue
             full = os.path.join(MAPS_DIR, item)
-            if os.path.isdir(full):
+            if os.path.isdir(full) and not os.path.islink(full):
                 tag = "已就绪" if os.path.exists(os.path.join(full, "map.yaml")) else "未转2D"
                 entries.append((f"{item} · {tag}", item))
 
@@ -990,15 +1121,36 @@ class NavLauncherWindow(QMainWindow):
         idx = self.map_combo.findData(prev)
         self.map_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.map_combo.blockSignals(False)
-        self._update_active_symlink()
+        return self._on_map_changed()
 
     def _on_map_changed(self):
-        self._update_active_symlink()
-        self.refresh_hardware_status()
+        if not self._sync_room_controls() or not self._update_active_symlink():
+            old = self.map_combo.findData(self._active_room)
+            if old >= 0:
+                self.map_combo.blockSignals(True)
+                self.map_combo.setCurrentIndex(old)
+                self.map_combo.blockSignals(False)
+            else:
+                self._active_room = None
+                self._load_room_data()
+                self._refresh_map_status()
+            return False
+        self._active_room = self.current_map_name()
+        self._load_room_data()
+        self._refresh_map_status()
+        self.append_log("地图", f"当前房间 [{self._active_room}]，启动 Nav2 后请重新确认定位。")
+        return True
+
+    def _load_room_data(self):
+        self.live_map.load_room(self.current_map_yaml())
+        self.rules.load(self.current_map_dir(), self.live_map.preview)
+        self.patrol.load_room(self.current_map_dir())
+        self.center.load_room(self.current_map_dir())
         self._refresh_waypoint_list()
-        self.append_log("地图", f"已切换至房间 [{self.current_map_name()}]")
 
     def create_new_map(self):
+        if not self._sync_room_controls():
+            return
         raw, ok = QInputDialog.getText(self, "新建房间 / 地图", "请输入房间或地图名称（如 实验室1、room_A）：")
         if not ok or not raw.strip():
             return
@@ -1008,11 +1160,10 @@ class NavLauncherWindow(QMainWindow):
             return
         os.makedirs(os.path.join(MAPS_DIR, name), exist_ok=True)
         self._refresh_map_list(select_name=name)
-        self._refresh_waypoint_list()
-        self.refresh_hardware_status()
-        self.append_log("地图", f"已新建并切换到房间 [{name}]")
 
     def delete_current_map(self):
+        if not self._sync_room_controls():
+            return
         name = self.current_map_name()
         if name == "default":
             QMessageBox.information(self, "提示", "默认根目录地图不可直接删除。")
@@ -1023,11 +1174,11 @@ class NavLauncherWindow(QMainWindow):
         )
         if reply != QMessageBox.Yes:
             return
-        shutil.rmtree(self.current_map_dir(), ignore_errors=True)
+        try:
+            shutil.rmtree(self.current_map_dir())
+        except OSError as exc:
+            QMessageBox.warning(self, "删除失败", str(exc))
         self._refresh_map_list()
-        self._refresh_waypoint_list()
-        self.refresh_hardware_status()
-        self.append_log("地图", f"已删除房间 [{name}]")
 
     def export_current_map(self):
         name = self.current_map_name()
@@ -1050,6 +1201,8 @@ class NavLauncherWindow(QMainWindow):
             QMessageBox.warning(self, "导出失败", str(exc))
 
     def import_map_archive(self):
+        if not self._sync_room_controls():
+            return
         in_path, _ = QFileDialog.getOpenFileName(self, "导入房间数据包", os.path.expanduser("~"), "Tar.gz (*.tar.gz)")
         if not in_path:
             return
@@ -1065,6 +1218,8 @@ class NavLauncherWindow(QMainWindow):
                     return
                 room_name = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", room_name.strip())
                 dest_dir = os.path.join(MAPS_DIR, room_name)
+                if room_name in ("default", "current", "bags") or os.path.islink(dest_dir):
+                    raise ValueError("请使用其它房间名称。")
                 os.makedirs(dest_dir, exist_ok=True)
                 for m in members:
                     fname = os.path.basename(m.name)
@@ -1073,9 +1228,8 @@ class NavLauncherWindow(QMainWindow):
                         if src_f is not None:
                             with open(os.path.join(dest_dir, fname), "wb") as out_f:
                                 shutil.copyfileobj(src_f, out_f)
-            self._refresh_map_list(select_name=room_name)
-            self._refresh_waypoint_list()
-            self.refresh_hardware_status()
+            if not self._refresh_map_list(select_name=room_name):
+                return
             self.append_log("导入", f"已导入房间 [{room_name}]")
             QMessageBox.information(self, "导入成功", f"已导入到房间 [{room_name}]！")
         except Exception as exc:
@@ -1109,58 +1263,81 @@ class NavLauncherWindow(QMainWindow):
         self.timer.start(4000)
         QTimer.singleShot(200, self.refresh_hardware_status)
 
+    def _probe(self, key, program, args, callback, timeout_ms=2000):
+        if key in self._probes:
+            return
+        proc = QProcess(self)
+        self._probes[key] = proc
+        timer = QTimer(proc)
+        timer.setSingleShot(True)
+        timer.timeout.connect(proc.kill)
+
+        def finish(code, status):
+            if self._probes.get(key) is not proc:
+                return
+            del self._probes[key]
+            timer.stop()
+            out = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+            proc.deleteLater()
+            callback(code if status == QProcess.NormalExit else None, out)
+
+        proc.finished.connect(finish)
+        proc.errorOccurred.connect(
+            lambda error: finish(None, None) if error == QProcess.FailedToStart else None
+        )
+        timer.start(timeout_ms)
+        proc.start(program, args)
+
+    def _lidar_result(self, code, out):
+        if code == 0:
+            self._set_chip_style(self.lbl_lidar, "雷达网络 可达", "ok")
+        elif code == 1:
+            self._set_chip_style(self.lbl_lidar, "雷达网络 不通", "warn")
+        else:
+            self._set_chip_style(self.lbl_lidar, "雷达 检测失败", "warn")
+
+    def _can_result(self, code, out):
+        if code is None:
+            self._set_chip_style(self.lbl_can, "CAN 检测失败", "warn")
+        elif code != 0:
+            self._set_chip_style(self.lbl_can, "CAN 未接入", "idle")
+        elif out.split()[1:2] == ["UP"] or (
+            out.split()[1:2] == ["UNKNOWN"] and re.search(r"\bUP\b", out)
+        ):
+            self._set_chip_style(self.lbl_can, "CAN 已启动", "ok")
+        else:
+            self._set_chip_style(self.lbl_can, "CAN 未激活", "warn")
+
     def refresh_hardware_status(self):
-        try:
-            r = subprocess.run(["ping", "-c", "1", "-W", "1", "192.168.1.162"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
-            self._set_chip_style(self.lbl_lidar, "雷达 在线" if r.returncode == 0 else "雷达 离线",
-                                 "ok" if r.returncode == 0 else "idle")
-        except Exception:
-            pass
+        self._probe("lidar", "ping", ["-c", "1", "-W", "1", self.cfg["ip"]], self._lidar_result)
+        self._probe("can", "ip", ["-br", "link", "show", self.cfg["can"]], self._can_result)
+        self._refresh_map_status()
+        if self._running("ranger_base"):
+            self._probe("battery", "bash", ["-lc", f"{ROS_SETUP} && exec ros2 topic echo --once /battery_state"],
+                        self._on_battery_polled, 3000)
+        else:
+            self._set_chip_style(self.lbl_battery, "电量 --", "idle")
+        self._update_mascot()
 
-        try:
-            r = subprocess.run(["ip", "-br", "link", "show", "can0"], capture_output=True, text=True, timeout=2)
-            if r.returncode == 0 and "UP" in r.stdout:
-                self._set_chip_style(self.lbl_can, "CAN 已启动", "ok")
-            elif r.returncode == 0:
-                self._set_chip_style(self.lbl_can, "CAN 未激活", "warn")
-            else:
-                self._set_chip_style(self.lbl_can, "CAN 未接入", "idle")
-        except Exception:
-            pass
-
+    def _refresh_map_status(self):
         name = self.current_map_name()
         if os.path.exists(self.current_map_yaml()):
             self._set_chip_style(self.lbl_map, f"地图 {name}", "ok")
         else:
             self._set_chip_style(self.lbl_map, f"{name} 未转2D", "warn")
 
-        self._poll_battery_async()
-        patrolling = any(
-            k in self.processes and self.processes[k].state() != QProcess.NotRunning
-            for k in ("nav2", "fast_lio", "path_play", "path_play_rev")
-        )
+    def _update_mascot(self):
+        patrolling = any(self._running(k) for k in ("nav2", "fast_lio", "path_play", "path_play_rev"))
         low_bat = "低电量" in self.lbl_battery.text()
-        self.mascot_strip.set_state(patrolling=patrolling, estop=self.estop_active, low_battery=low_bat)
+        self.mascot_strip.set_state(patrolling=patrolling, estop=bool(self.estop_active), low_battery=low_bat)
 
-    def _poll_battery_async(self):
-        if self._battery_proc is not None and self._battery_proc.state() != QProcess.NotRunning:
-            return
-        ranger_proc = self.processes.get("ranger_base")
-        if not ranger_proc or ranger_proc.state() == QProcess.NotRunning:
+    def _on_battery_polled(self, code, out):
+        m_pct = re.search(r"percentage:\s*([0-9]+(?:\.[0-9]+)?)", out)
+        m_vol = re.search(r"voltage:\s*([0-9]+(?:\.[0-9]+)?)", out)
+        if code != 0 or not self._running("ranger_base") or not (m_pct or m_vol):
             self._set_chip_style(self.lbl_battery, "电量 --", "idle")
-            return
-        proc = QProcess(self)
-        proc.setProcessChannelMode(QProcess.MergedChannels)
-        proc.finished.connect(lambda code, status, p=proc: self._on_battery_polled(p))
-        self._battery_proc = proc
-        proc.start("bash", ["-lc", f"{ROS_SETUP} && timeout 2 ros2 topic echo --once /battery_state"])
-
-    def _on_battery_polled(self, proc: QProcess):
-        out = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
-        m_pct = re.search(r"percentage:\s*([0-9.]+)", out)
-        m_vol = re.search(r"voltage:\s*([0-9.]+)", out)
-        if not m_pct and not m_vol:
+            self.center.battery(None)
+            self._update_mascot()
             return
         pct = float(m_pct.group(1)) if m_pct else None
         vol = float(m_vol.group(1)) if m_vol else None
@@ -1172,12 +1349,18 @@ class NavLauncherWindow(QMainWindow):
         if vol is not None:
             parts.append(f"{vol:.1f}V")
         text = " ".join(parts)
-        if pct is not None and pct < 20.0:
+        self.center.battery(pct)
+        if pct is not None and pct <= self.cfg["threshold"]:
             self._set_chip_style(self.lbl_battery, f"低电量 {text}", "err")
         else:
             self._set_chip_style(self.lbl_battery, f"电量 {text}", "ok")
 
+        self._update_mascot()
+
     # ---------- 服务启停 ----------
+    def _running(self, key: str) -> bool:
+        return key in self.processes and self.processes[key].state() != QProcess.NotRunning
+
     def _set_btn_running(self, key: str, is_running: bool):
         btn, idle_text, run_text = self.service_buttons[key]
         btn.setText(run_text if is_running else idle_text)
@@ -1187,29 +1370,143 @@ class NavLauncherWindow(QMainWindow):
         btn.style().unpolish(btn)
         btn.style().polish(btn)
 
+    def _arbiter_ready(self):
+        return (self.estop_active is False and self._estop_target is None
+                and self._arbiter_routed and time.monotonic() - self._estop_stamp <= 1)
+
+    def _cancel_starts(self, reason="", key=None):
+        waiting = self._pending_start.copy() if key is None else self._pending_start & {key}
+        if not waiting:
+            return
+        self._pending_start.difference_update(waiting)
+        if not self._pending_start:
+            self._start_timeout.stop()
+        for name in waiting:
+            self._set_btn_running(name, False)
+        self._sync_room_controls()
+        if reason:
+            self.append_log("安全仲裁", reason)
+
+    def _wait_for_arbiter(self, key):
+        if key == "ranger_base" and self._base_lost_during_nav:
+            self.append_log("底盘", "底盘曾在导航期间停止。请先取消旧目标并停止 Nav2，再启动底盘。")
+            return True
+        if self.estop_active is True or self._estop_target is not None:
+            self.append_log("安全仲裁", "急停锁定或正在确认，未启动。请先核实车辆状态。")
+            return True
+        if self._arbiter_ready():
+            if key == "ranger_base" and self._base_present:
+                self.append_log("底盘", "检测到底盘节点已连接，请检查是否已在其他窗口运行。")
+                return True
+            if key == "ranger_base" and (self._arbiter_source != "idle" or self.live_map.canvas.busy):
+                self.append_log("安全仲裁", "仍有速度输入，请取消旧目标并停止遥控后再启动底盘。")
+                return True
+            return False
+        self._start_estop_client()
+        if not self._running("arbiter") and self.estop_active is None:
+            if self._running("nav2") or self._running("ranger_base"):
+                self.append_log("安全仲裁", "仲裁中断，请先取消 RViz 目标并停止 Nav2 和底盘，再重新启动。")
+                return True
+        self._queue_start(key)
+        self._resume_starts()
+        return True
+
+    def _queue_start(self, key):
+        self._pending_start.add(key)
+        if not self._start_timeout.isActive():
+            self._start_timeout.start(10000)
+        self.service_buttons[key][0].setText("等待仲裁（点击取消）")
+        self._sync_room_controls()
+        self.append_log("安全仲裁", "正在检查仲裁节点和速度话题，请稍候。")
+
+    def _resume_starts(self):
+        if not self._pending_start:
+            return
+        if self.estop_active is True or self._estop_target is not None:
+            self._cancel_starts("急停锁定或正在确认，已取消启动。")
+        elif self.estop_active is None:
+            if not self._running("arbiter") and time.monotonic() - self._arbiter_free_stamp <= 1:
+                self._cancel_starts(key="arbiter")
+                self.start_service("arbiter")
+        elif self._arbiter_ready():
+            self._cancel_starts(key="arbiter")
+            # Only resume explicit service starts. Never queue a movement goal.
+            for key in ("ranger_base", "nav2"):
+                if key in self._pending_start:
+                    self._cancel_starts(key=key)
+                    self.start_service(key)
+
     def toggle_service(self, key: str):
-        if key in self.processes and self.processes[key].state() != QProcess.NotRunning:
+        if key in self._pending_start:
+            self._cancel_starts("已取消等待启动。", key)
+        elif key == "arbiter" and self._running(key) and (
+                self._pending_start or self._running("nav2") or self._running("ranger_base")):
+            self.append_log("安全仲裁", "底盘或 Nav2 正在使用仲裁。如需关闭所有服务，请点「全部停止」。")
+        elif self._running(key):
             self.stop_service(key)
         else:
             self.start_service(key)
 
     def start_service(self, key: str):
+        if self._running(key) or key in self._pending_start:
+            return
         mutex_pair = {"livox_msg": "livox_nav", "livox_nav": "livox_msg"}
         if key in mutex_pair:
             other = mutex_pair[key]
-            if other in self.processes and self.processes[other].state() != QProcess.NotRunning:
+            if self._running(other):
                 self.stop_service(other)
 
+        if key in ("path_play", "path_play_rev") and (
+                self.live_map.canvas.busy or self.patrol.active or self.center.docking or self.center.charging):
+            self.append_log("轨迹回放", "请先结束实时地图导航任务。")
+            return
+        if key == "nav2" and not self.service_buttons[key][0].isEnabled():
+            return
         if key == "nav2" and not os.path.exists(self.current_map_yaml()):
             QMessageBox.warning(self, "未找到 2D 地图", f"房间 [{self.current_map_name()}] 尚未生成 2D 地图，请先在「地图构建」页建图并转换。")
             return
 
-        self._update_active_symlink()
-        active_dir = os.path.join(MAPS_DIR, "current")
-        active_yaml = os.path.join(active_dir, "map.yaml")
+        if key in ("ranger_base", "nav2") and self._wait_for_arbiter(key):
+            return
+        if key == "arbiter":
+            if self._running("nav2") or self._running("ranger_base"):
+                self.append_log("安全仲裁", "请先取消 RViz 目标并停止 Nav2 和底盘，避免旧指令恢复执行。")
+                return
+            self._start_estop_client()
+            if self.estop_active is not None or self._estop_target is not None:
+                self.append_log("安全仲裁", "已有仲裁反馈或急停请求，未重复启动。请核实仲裁输出话题。")
+                return
+            if time.monotonic() - self._arbiter_free_stamp > 1:
+                self._queue_start(key)
+                return
+            self._arbiter_free_stamp = 0.0
+        if key in ROOM_SERVICES and not self._update_active_symlink():
+            return
+        active_dir = self.current_map_dir()
         cmd = self.service_cmds[key]
+        active_yaml = None
+        if key in ("livox_nav", "livox_msg"):
+            try:
+                lidar = json.loads(self.lidar_config.read_text())
+                lidar["lidar_configs"][0]["ip"] = self.cfg["ip"]
+                save(self.console_dir/"livox.json", lidar)
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+                self.append_log("雷达", f"读取配置失败：{exc}")
+                return
         if key == "nav2":
-            cmd = f"{ROS_SETUP} && exec ros2 launch ranger_nav2 nav2_bringup.launch.py map:={shlex.quote(active_yaml)} cloud_topic:=/livox/lidar use_rviz:=true"
+            try:
+                params = Path(WS_ROOT)/"ros2_ws/install/ranger_nav2/share/ranger_nav2/config/nav2_params.yaml"
+                # Humble 的 launch 参数重写会损坏中文路径。保留已锁定房间的
+                # ASCII 软链接，不要 resolve；有区域时仍使用生成的临时地图。
+                source_yaml = os.path.join(MAPS_DIR, "current", "map.yaml")
+                active_yaml, custom = self.rules.prepare(source_yaml, params)
+            except Exception as exc:
+                QMessageBox.warning(self, "区域加载失败", str(exc))
+                return
+            rviz = "true" if self.cfg["rviz"] else "false"
+            cmd = f"{ROS_SETUP} && exec ros2 launch ranger_nav2 nav2_bringup.launch.py map:={shlex.quote(active_yaml)} cloud_topic:=/livox/lidar use_rviz:={rviz}"
+            if custom:
+                cmd += f" params_file:={shlex.quote(custom)}"
         elif key == "path_record":
             cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_recorder.py --output {shlex.quote(os.path.join(active_dir, 'recorded_path.json'))}"
         elif key == "path_play":
@@ -1226,14 +1523,15 @@ class NavLauncherWindow(QMainWindow):
             bag_out = os.path.join(bags_dir, f"bag_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
             cmd = (
                 f"{ROS_SETUP} && exec ros2 bag record -o {shlex.quote(bag_out)} "
-                "/scan /odom /tf /tf_static /cmd_vel /cmd_vel_nav /amcl_pose /system_state"
+                f"/scan /odom /tf /tf_static /cmd_vel /cmd_vel_nav {ARBITER_OUTPUT} /amcl_pose /system_state"
             )
 
+        self._launch_service(key, cmd, active_yaml)
+
+    def _launch_service(self, key, cmd, active_yaml):
         stale_patterns = {
             "livox_msg": "livox_ros_driver2_node",
             "livox_nav": "livox_ros_driver2_node",
-            "ranger_base": "ranger_base_node",
-            "arbiter": "cmd_vel_arbiter.py",
             "tcp_bridge": "mobile_base_nav2_bridge.py",
             "path_record": "path_recorder.py",
             "path_play": "path_player.py",
@@ -1250,17 +1548,33 @@ class NavLauncherWindow(QMainWindow):
         proc.readyReadStandardOutput.connect(
             lambda l=label, p=proc: self.append_log(l, bytes(p.readAllStandardOutput()).decode("utf-8", errors="replace"))
         )
-        proc.finished.connect(lambda code, status, k=key: self._on_service_finished(k, code))
-        proc.start("setsid", ["bash", "-lc", cmd])
+        proc.finished.connect(lambda code, status: self._on_service_finished(key, proc, code))
+        proc.errorOccurred.connect(
+            lambda err: self._on_service_finished(key, proc, -1) if err == QProcess.FailedToStart else None
+        )
         self.processes[key] = proc
         self._set_btn_running(key, True)
-        self.append_log(label, "已启动")
+        self.append_log(label, "正在启动")
+        if key == "nav2":
+            self.live_map.load_room(active_yaml)
+            proc.started.connect(self.live_map.start_client)
+        proc.start("setsid", ["bash", "-lc", cmd])
+        self._sync_room_controls()
 
     def stop_service(self, key: str):
+        if key in self._pending_start:
+            self._cancel_starts(key=key)
+            return
+        if key == "arbiter":
+            self._cancel_starts("已停止安全仲裁，取消等待启动。")
         proc = self.processes.get(key)
         if not proc or proc.state() == QProcess.NotRunning:
             self._set_btn_running(key, False)
             return
+        if key == "nav2":
+            self.center.abort_return()
+            self.live_map.cancel_goal()
+            self.live_map.stop_client()
         pid = proc.processId()
         if pid > 0:
             try:
@@ -1276,29 +1590,61 @@ class NavLauncherWindow(QMainWindow):
             except ProcessLookupError:
                 pass
 
-    def _on_service_finished(self, key: str, code: int):
+    def _on_service_finished(self, key: str, proc: QProcess, code: int):
+        if self.processes.get(key) is not proc:
+            return
+        del self.processes[key]
         self._set_btn_running(key, False)
+        self._sync_room_controls()
+        if key == "nav2":
+            self._base_lost_during_nav = False
+            self.live_map.stop_client()
+        if key == "ranger_base" and self._running("nav2"):
+            self._base_lost_during_nav = True
+            self.append_log("底盘", "请在 RViz 取消旧目标并停止 Nav2，再重新启动底盘。")
+        if key == "arbiter":
+            self._estop_lost()
         self.append_log(self.service_buttons[key][1], f"已停止 (code={code})")
 
     def stop_all_services(self):
+        self._cancel_starts()
+        self.patrol.daily.setChecked(False)
+        self.center.abort_return()
+        self._cancel_navigation()
         for key in list(self.processes.keys()):
             self.stop_service(key)
         self.append_log("系统", "已发送全部停止指令")
 
-    def _run_oneshot(self, tag: str, program: str, args: list[str]):
+    def _run_oneshot(self, tag: str, program: str, args: list[str], *, room=False, map_edit=False):
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.MergedChannels)
         proc.readyReadStandardOutput.connect(
-            lambda p=proc, t=tag: self.append_log(t, bytes(p.readAllStandardOutput()).decode("utf-8", errors="replace"))
+            lambda: self.append_log(tag, bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace"))
         )
-        proc.finished.connect(
-            lambda code, status, t=tag, p=proc: (
-                self.append_log(t, f"完成 (code={code})"),
-                self.refresh_hardware_status(),
-                self.oneshot_procs.remove(p) if p in self.oneshot_procs else None,
-            )
+
+        def finish(code, status):
+            if proc not in self.oneshot_procs:
+                return
+            self.oneshot_procs.remove(proc)
+            self._room_jobs.pop(proc, None)
+            proc.deleteLater()
+            unlocked = self._sync_room_controls()
+            if map_edit and unlocked:
+                self._refresh_map_list()
+            elif room:
+                self._refresh_waypoint_list()
+            self.append_log(tag, "完成" if status == QProcess.NormalExit and code == 0 else f"失败 (code={code})")
+            self.refresh_hardware_status()
+
+        proc.finished.connect(finish)
+        proc.errorOccurred.connect(
+            lambda err: finish(-1, None) if err == QProcess.FailedToStart else None
         )
         self.oneshot_procs.append(proc)
+        if room or map_edit:
+            proc.setProperty("map_edit", map_edit)
+            self._room_jobs[proc] = tag
+            self._sync_room_controls()
         self.append_log(tag, "执行中...")
         proc.start(program, args)
 
@@ -1358,7 +1704,10 @@ class NavLauncherWindow(QMainWindow):
     def _refresh_waypoint_list(self):
         self.wp_list.clear()
         self.quick_wp_combo.clear()
-        for idx, it in enumerate(self._load_room_waypoints()):
+        items = self._load_room_waypoints()
+        self.patrol.update_points(items)
+        self.center.update_points(items)
+        for idx, it in enumerate(items):
             name = it["label"] or f"点位 {idx}"
             deg = math.degrees(it["yaw"])
             txt = f"[{idx}] {name}  ({it['x']:.2f}, {it['y']:.2f}, {deg:.0f}°)"
@@ -1368,17 +1717,35 @@ class NavLauncherWindow(QMainWindow):
             self.quick_wp_combo.addItem(txt, it)
 
     def _goto_wp(self, wp: dict):
-        self._update_active_symlink()
-        active_dir = os.path.join(MAPS_DIR, "current")
+        if self.patrol.active or self.center.pending_return or self.center.docking or self.center.charging:
+            self.append_log("点位", "请先结束巡航或回充")
+            return
+        if self._running("nav2"):
+            page = self.live_map
+            self.tabs.setCurrentWidget(page)
+            if page.canvas.busy:
+                self.append_log("点位", "请先结束当前导航任务。")
+                return
+            if page.blocked():
+                self.append_log("点位", page.blocked())
+                return
+            page.canvas.goal = (wp["x"], wp["y"], wp["yaw"])
+            page.canvas.update()
+            page.start_goal()
+            return
+        if "nav2" in self._pending_start or not self._arbiter_ready():
+            self.append_log("点位", "请先确认 Nav2 和安全仲裁已就绪，再下发目标。")
+            return
+        active_dir = self.current_map_dir()
         wp_id = int(wp["id"])
         name = wp.get("label") or f"点位 {wp_id}"
         cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 ros2_nav_cli.py goto --id {wp_id} --cid {wp_id} --maps-dir {shlex.quote(active_dir)}"
-        self._run_oneshot(f"前往 {name}", "bash", ["-lc", cmd])
+        self._run_oneshot(f"前往 {name}", "bash", ["-lc", cmd], room=True)
 
     def _localize_wp(self, wp: dict):
         name = wp.get("label") or f"点位 {wp['id']}"
         cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 set_initial_pose.py --x {wp['x']:.4f} --y {wp['y']:.4f} --yaw {wp['yaw']:.4f}"
-        self._run_oneshot(f"定位至 {name}", "bash", ["-lc", cmd])
+        self._run_oneshot(f"定位至 {name}", "bash", ["-lc", cmd], room=True)
 
     def goto_quick_waypoint(self):
         wp = self.quick_wp_combo.currentData()
@@ -1416,8 +1783,7 @@ class NavLauncherWindow(QMainWindow):
         label_clean = label.strip().replace(" ", "_")
         label_arg = f" --label {shlex.quote(label_clean)}" if label_clean else ""
         cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 record_waypoint.py --maps-dir {shlex.quote(cur_dir)}{label_arg}"
-        self._run_oneshot("记录点位", "bash", ["-lc", cmd])
-        QTimer.singleShot(2800, self._refresh_waypoint_list)
+        self._run_oneshot("记录点位", "bash", ["-lc", cmd], room=True)
 
     def delete_selected_waypoint(self):
         row = self.wp_list.currentRow()
@@ -1444,27 +1810,150 @@ class NavLauncherWindow(QMainWindow):
         with open(last_file, "r", encoding="utf-8") as f:
             p = json.load(f)
         cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 set_initial_pose.py --x {float(p['x']):.4f} --y {float(p['y']):.4f} --yaw {float(p['yaw']):.4f}"
-        self._run_oneshot("恢复上次位置", "bash", ["-lc", cmd])
+        self._run_oneshot("恢复上次位置", "bash", ["-lc", cmd], room=True)
 
     # ---------- 硬件与建图工具 ----------
-    def toggle_estop(self):
-        self.estop_active = not self.estop_active
-        val = "true" if self.estop_active else "false"
-        self.btn_estop.setText("解除急停" if self.estop_active else "软件急停")
-        self.btn_estop.setProperty("estopActive", "true" if self.estop_active else "false")
-        if hasattr(self.btn_estop, "set_pulse"):
-            self.btn_estop.set_pulse(self.estop_active)
+    def _init_estop(self):
+        self._estop_watch = QTimer(self)
+        self._estop_watch.setSingleShot(True)
+        self._estop_watch.timeout.connect(self._estop_lost)
+        self._estop_timeout = QTimer(self)
+        self._estop_timeout.setSingleShot(True)
+        self._estop_timeout.timeout.connect(lambda: self._estop_failed("未收到服务应答和对应状态"))
+        self._estop_proc.readyReadStandardOutput.connect(self._read_estop)
+        self._estop_proc.finished.connect(self._estop_lost)
+        self._estop_proc.errorOccurred.connect(self._estop_lost)
+        self._estop_proc.setProcessChannelMode(QProcess.ForwardedErrorChannel)
+        self._render_estop()
+        self._start_estop_client()
+
+    def _start_estop_client(self):
+        if self._estop_proc.state() == QProcess.NotRunning:
+            script = shlex.quote(os.path.join(WS_ROOT, "estop_client.py"))
+            self._estop_proc.start("bash", ["-lc", f"source /opt/ros/humble/setup.bash && exec /usr/bin/python3 -u {script}"])
+
+    def _render_estop(self):
+        active = self.estop_active
+        target = self._estop_target
+        if target is not None:
+            text, state = ("急停确认中" if target else "解除确认中"), "warn"
+        elif active is None:
+            text, state = "急停状态未知", "warn"
+        elif active:
+            text, state = "仲裁已锁定", "err"
+        elif not self._arbiter_routed:
+            text, state = "仲裁话题未就绪", "warn"
+        else:
+            text, state = "仲裁未锁定", "idle"
+        self._set_chip_style(self.lbl_estop, text, state)
+        self.btn_release.setEnabled(active is True and target is None)
+        self.btn_estop.setEnabled(target is not True)
+        self.btn_estop.setProperty("estopActive", "true" if active else "false")
+        self.btn_estop.set_pulse(bool(active))
         self.btn_estop.style().unpolish(self.btn_estop)
         self.btn_estop.style().polish(self.btn_estop)
-        cmd = f"{ROS_SETUP} && ros2 service call /cmd_vel_arbiter/set_estop std_srvs/srv/SetBool '{{data: {val}}}'"
-        self._run_oneshot("软件急停", "bash", ["-lc", cmd])
+        self._update_mascot()
+
+    def _estop_lost(self):
+        self._estop_watch.stop()
+        self._arbiter_routed = False
+        self._arbiter_free_stamp = 0.0
+        self._cancel_starts("仲裁反馈中断，已取消等待启动。")
+        self.estop_active = None
+        if self._estop_target is not None:
+            self._estop_failed("仲裁反馈中断")
+        else:
+            self._render_estop()
+
+    def _estop_failed(self, reason: str):
+        self._estop_timeout.stop()
+        self._estop_target = None
+        self._render_estop()
+        self.append_log("软件急停", f"请求未确认：{reason}。请核实车辆状态。")
+
+    def confirm_release(self):
+        reply = QMessageBox.question(
+            self, "解除软件急停",
+            "解除后，仍在发送的导航或遥控指令可能让底盘立即移动。确认解除？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply == QMessageBox.Yes:
+            self.request_estop(False)
+
+    def request_estop(self, active: bool):
+        if active:
+            self._cancel_starts("已请求急停，取消等待启动。")
+            self.patrol.daily.setChecked(False)
+            self.center.auto.setChecked(False)
+            self.center.abort_return()
+            self._cancel_navigation()
+        if self._estop_target is True:
+            return
+        if not active and (self._estop_target is not None or self.estop_active is not True
+                           or time.monotonic() - self._estop_stamp > 1):
+            self.append_log("软件急停", "锁定反馈已变化，未发送解除请求。")
+            return
+        if self._estop_proc.state() != QProcess.Running:
+            self._start_estop_client()
+            self._estop_failed("状态客户端未就绪，请重试")
+            return
+        self._estop_id += 1
+        self._estop_target = active
+        self._estop_ack = False
+        self._estop_timeout.start(2500)
+        self._render_estop()
+        req = dict(id=self._estop_id, active=active, stamp=time.monotonic())
+        if self._estop_proc.write((json.dumps(req) + "\n").encode()) < 0:
+            self._estop_failed("请求发送失败")
+
+    def _read_estop(self):
+        while self._estop_proc.canReadLine():
+            line = bytes(self._estop_proc.readLine())
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or time.monotonic() - event.get("stamp", 0) > 1:
+                continue
+            if "can_start_arbiter" in event:
+                self._arbiter_free_stamp = event["stamp"] if event["can_start_arbiter"] is True else 0.0
+                continue
+            if "id" in event:
+                if event["id"] == self._estop_id and self._estop_target is not None:
+                    if event.get("success") is True:
+                        self._estop_ack = True
+                    else:
+                        self._estop_failed(event.get("message") or "服务拒绝请求")
+                continue
+            if not isinstance(event.get("active"), bool):
+                continue
+            self._arbiter_free_stamp = 0.0
+            self._estop_stamp = event["stamp"]
+            self._estop_watch.start(max(1, int(1200 - (time.monotonic() - self._estop_stamp) * 1000)))
+            routed = event.get("routed") is True
+            changed = self.estop_active is not event["active"] or self._arbiter_routed != routed
+            self._arbiter_routed = routed
+            self._base_present = event.get("base_present") is True
+            self._arbiter_source = event.get("source", "")
+            self.estop_active = event["active"]
+            if self._estop_ack and self._estop_target is self.estop_active:
+                self._estop_timeout.stop()
+                self._estop_target = None
+                self.append_log("软件急停", "仲裁已锁定" if self.estop_active else "仲裁已解除锁定")
+                changed = True
+            if changed:
+                self._render_estop()
+        self._resume_starts()
 
     def bringup_can0(self):
-        cmd = "modprobe gs_usb && (ip link set can0 down 2>/dev/null || true) && ip link set can0 up type can bitrate 500000 && ip -br link show can0"
+        can = shlex.quote(self.cfg["can"])
+        cmd = f"modprobe gs_usb && (ip link set {can} down 2>/dev/null || true) && ip link set {can} up type can bitrate 500000 && ip -br link show {can}"
         self._run_oneshot("激活 CAN", "pkexec", ["bash", "-c", cmd])
 
     def bringup_lidar_net(self):
-        cmd = 'nmcli connection up "有线连接 2" && ip route get 192.168.1.162 && ping -c 2 -W 1 192.168.1.162'
+        net = shlex.quote(self.cfg["network"])
+        ip = shlex.quote(self.cfg["ip"])
+        cmd = f"nmcli connection up {net} && ip route get {ip} && ping -c 2 -W 1 {ip}"
         self._run_oneshot("雷达网口", "bash", ["-lc", cmd])
 
     def check_chassis_state(self):
@@ -1472,7 +1961,7 @@ class NavLauncherWindow(QMainWindow):
 
     def build_topology(self):
         cmd = f"python3 {TOPOLOGY_SCRIPT} --maps-dir {shlex.quote(self.current_map_dir())}"
-        self._run_oneshot("生成拓扑图", "bash", ["-lc", cmd])
+        self._run_oneshot("生成拓扑图", "bash", ["-lc", cmd], room=True)
 
     def save_3d_map(self):
         cur_dir = self.current_map_dir()
@@ -1483,7 +1972,7 @@ class NavLauncherWindow(QMainWindow):
             f"for f in {shlex.quote(os.path.join(WS_ROOT, 'test.pcd'))} {shlex.quote(os.path.expanduser('~/test.pcd'))} {shlex.quote(PCD_PATH)}; do "
             f"[ -f \"$f\" ] && cp -f \"$f\" {shlex.quote(dest_pcd)} && echo \"已保存 3D 点云: {dest_pcd}\" && break; done"
         )
-        self._run_oneshot("保存 3D 地图", "bash", ["-lc", cmd])
+        self._run_oneshot("保存 3D 地图", "bash", ["-lc", cmd], room=True)
 
     def _find_latest_pcd(self) -> str | None:
         candidates = [
@@ -1502,24 +1991,37 @@ class NavLauncherWindow(QMainWindow):
             QMessageBox.warning(self, "未找到点云文件", "请先运行 FAST-LIO2 建图并点击「保存 3D 点云」。")
             return
         cur_dir = self.current_map_dir()
-        map_name = self.current_map_name()
         cmd = f"mkdir -p {shlex.quote(cur_dir)} && python3 {PCD2PGM_SCRIPT} {shlex.quote(pcd_file)} -o {shlex.quote(cur_dir)} -n map --z-min 0.15 --z-max 1.5"
-        self._run_oneshot("转 2D 地图", "bash", ["-lc", cmd])
-        QTimer.singleShot(2500, lambda: self._refresh_map_list(select_name=map_name))
+        self._run_oneshot("转 2D 地图", "bash", ["-lc", cmd], map_edit=True)
 
     def open_map_editor(self):
         pgm_path = os.path.join(self.current_map_dir(), "map.pgm")
         if not os.path.exists(pgm_path):
             QMessageBox.warning(self, "未找到 2D 地图", f"房间 [{self.current_map_name()}] 尚未生成 map.pgm。")
             return
-        subprocess.Popen(["python3", MAP_EDITOR_SCRIPT, pgm_path])
-        self.append_log("地图修图", f"已打开 {pgm_path}")
+        self._run_oneshot("地图修图", sys.executable, [MAP_EDITOR_SCRIPT, pgm_path], map_edit=True)
 
     def open_teleop_terminal(self):
-        subprocess.Popen(["gnome-terminal", "--", "bash", "-lc", f"{ROS_SETUP} && ros2 run teleop_twist_keyboard teleop_twist_keyboard; exec bash"])
+        subprocess.Popen(["gnome-terminal", "--", "bash", "-lc", f"{ROS_SETUP} && ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args -r cmd_vel:=/cmd_vel/teleop; exec bash"])
         self.append_log("键盘遥控", "已打开遥控终端")
 
     def closeEvent(self, event):
+        self._cancel_starts()
+        self.timer.stop()
+        self.center.timer.stop()
+        self.patrol.timer.stop()
+        self.center.remote.close()
+        self.center.abort_return()
+        self.live_map.cancel_goal()
+        self.live_map.stop_client()
+        if self._estop_proc.state() != QProcess.NotRunning:
+            self._estop_proc.closeWriteChannel()
+            if not self._estop_proc.waitForFinished(400):
+                self._estop_proc.kill()
+                self._estop_proc.waitForFinished(200)
+        for probe in list(self._probes.values()):
+            probe.kill()
+            probe.waitForFinished(200)
         for proc in list(self.processes.values()):
             try:
                 proc.readyReadStandardOutput.disconnect()
@@ -1539,6 +2041,7 @@ class NavLauncherWindow(QMainWindow):
                         os.killpg(pid, signal.SIGTERM)
                     except ProcessLookupError:
                         pass
+        self.rules.work.cleanup()
         event.accept()
 
 

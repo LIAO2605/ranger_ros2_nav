@@ -59,7 +59,7 @@ bash install_on_new_pc.sh
 
 1. **Livox Mid-360s 网络**：
    - 将连接雷达的有线网口设为静态 IP `192.168.1.50/24` 并关闭 IPv6。
-   - 按实际雷达 IP 修改 `ros2_ws/src/livox_ros_driver2/config/MID360s_config.json` 中的 `lidar_configs[0].ip`（默认示例为 `192.168.1.162`）。
+   - 使用桌面控制台时，在「系统中心 → 配置中心」设置雷达 IP（默认 `192.168.1.162`）。独立启动雷达驱动时按实际情况设置 `MID360s_config.json` 中的 `lidar_configs[0].ip`。
 2. **Ranger Mini 3.0 CAN**：
    ```bash
    sudo modprobe gs_usb
@@ -76,4 +76,51 @@ python3 nav_launcher_ui.py
 
 基本工作流：
 1. **建图**：启动 `Livox 雷达驱动 (建图用)` + `FAST-LIO2 3D 建图` → 走一圈 → `保存 3D 点云地图` → `转换为 Nav2 2D 地图`。
-2. **定位与导航**：启动 `Livox 雷达驱动 (Nav2 导航用)` + `Ranger Mini 3.0 底盘驱动` + `速度安全仲裁` + `Nav2 自主导航` → 在 RViz2 中使用 `2D Pose Estimate` 初始化位姿 → 使用 `Nav2 Goal` 或录制/回放自定义轨迹。
+2. **定位与导航**：依次启动「导航雷达」「底盘驱动」「Nav2」，安全仲裁会自动启动。确认「仲裁未锁定」 → 在 RViz2 中使用 `2D Pose Estimate` 初始化位姿 → 使用 `Nav2 Goal` 或录制/回放自定义轨迹。
+
+### 控制台的速度仲裁和地图切换
+
+- 控制台启动的底盘只订阅 `/cmd_vel/arbitrated`。点击启动底盘或 Nav2 时，控制台自动启动安全仲裁，确认速度话题和急停反馈就绪后再启动所选服务。Nav2 的 `/cmd_vel` 和键盘的 `/cmd_vel/teleop` 才会经仲裁发送到底盘。单独使用底盘 launch 文件时默认输入仍是 `/cmd_vel`。请勿混用这两种配置。
+- 按钮显示「等待仲裁」时可再次点击取消。超过 10 秒未就绪、收到急停锁定反馈或点击「全部停止」会取消等待。仲裁中断后请先在 RViz 取消目标，停止 Nav2 和底盘，确认车辆安全后再重新启动。
+- 「软件急停」请求需要服务成功应答和后续状态反馈。超过约 1.2 秒没有反馈时，控制台显示「急停状态未知」并禁用解除。点击「刷新状态」可重新启动已退出的状态客户端。
+- 「仲裁已锁定」只代表仲裁节点的状态，无法确认车辆已停稳。解除会清空缓存指令，持续发送的新指令仍可使车辆移动。软件急停不能替代硬件急停。
+- Nav2、建图、位姿记录、轨迹、TCP 桥接和房间相关操作运行时，控制台锁定房间。将鼠标移到「房间已锁定」可查看占用任务。结束相关任务后切换房间，再启动 Nav2 并重新定位。控制台无法管理从其他终端独立启动的导航进程。
+- 「雷达网络 可达」只反映 Ping 结果。CAN 状态来自系统接口，电量来自底盘消息。
+
+已完成首次安装的工作区可在项目根目录执行增量编译和离线验证。
+
+```bash
+sudo apt install python3-yaml python3-pyqt5 python3-numpy openssl iproute2 iputils-ping
+source /opt/ros/humble/setup.bash
+(cd ros2_ws && colcon build --packages-select ranger_bringup ranger_nav2)
+/usr/bin/python3 -m unittest discover -s tests -v
+/usr/bin/python3 tests/ros_estop_check.py
+```
+
+第二个测试在本机独立 ROS 域中使用专用测试话题运行仲裁节点和控制台客户端，不启动底盘。
+
+### 实时地图
+
+在「导航作业」中启动 Nav2 后打开「实时地图」。控制台保留 RViz2，可用它的 2D Pose Estimate 或控制台已有的定位功能设置初始位姿。启动前只显示当前房间的本地预览。
+
+- **查看位置**　蓝色箭头表示机器人，橙色箭头表示目标。蓝色实线是 Nav2 的全局规划路径，绿色虚线是控制台根据近期位姿绘制的轨迹。初次显示会放大有障碍物的区域，点击「全图」可查看完整范围。
+- **选择目标**　左键点击空闲栅格，默认沿用当前朝向。按住左键拖动可指定朝向。右键拖动平移，滚轮缩放。开启跟随后地图以机器人为中心。
+- **下发与取消**　在地图上选点后按「开始导航」。使用原有「前往该点位」按钮时，该按钮直接下发所选点位。由控制台启动 Nav2 时，两种方式共用任务面板，可查看剩余距离、预计剩余时间和已用时间。「取消导航」只取消此面板发出的目标，收到 Nav2 最终结果后才确认取消。RViz、轨迹回放和 TCP 客户端单独发送的任务不由面板管理。
+- **数据来源**　实时栅格来自 `/map`，路径来自 `/plan`，位姿来自 `map → base_link`，任务数据来自 `NavigateToPose`。本地地图与实时栅格的尺寸、原点、分辨率或障碍位置不匹配时禁止下发。连接中断、位姿过期、仲裁状态未知或锁定时也禁止从地图下发新目标。这些提示不会自动取消已运行的任务。
+
+在项目根目录运行本机集成测试。测试使用模拟导航服务和隔离话题，不启动底盘。
+
+```bash
+source /opt/ros/humble/setup.bash
+/usr/bin/python3 tests/ros_map_check.py
+```
+
+### 巡航、区域与系统中心
+
+详见 [桌面控制台操作说明](CONSOLE_GUIDE.md)。下列两项测试分别验证本机 ROS 节点和本机 HTTPS 配对，均不连接底盘。HTTPS 测试只监听回环地址。
+
+```bash
+source /opt/ros/humble/setup.bash
+/usr/bin/python3 tests/ros_estop_check.py
+/usr/bin/python3 tests/web_check.py
+```

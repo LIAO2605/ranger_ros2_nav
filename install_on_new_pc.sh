@@ -54,6 +54,6 @@ gio set "${DESKTOP_DIR}/ROS2_Nav_Launcher.desktop" metadata::trusted true 2>/dev
 echo ""
 echo "=========================================="
 echo " 全部安装与编译完成！"
-echo " 1. 如有需要请按 ROS2_MIGRATION_GUIDE.md 配置雷达网口静态 IP (192.168.1.50/24)"
+echo " 1. 如有需要请按 README.md 配置雷达网口静态 IP (192.168.1.50/24)"
 echo " 2. 双击桌面「ROS2 导航控制台」即可一键启动所有功能！"
 echo "=========================================="

@@ -1,0 +1,103 @@
+import base64
+import math
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+import zlib
+from unittest.mock import Mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt5.QtCore import QPointF, Qt
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication
+import numpy as np
+
+from live_map import Grid, LiveMapPage
+
+
+class MapTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "map.pgm").write_bytes(b"P5\n3 2\n255\n" + bytes([0, 120, 254, 254, 254, 254]))
+        path = root / "map.yaml"
+        path.write_text("image: map.pgm\nresolution: 0.5\norigin: [-2, 1, 0]\n")
+        self.page = LiveMapPage(lambda: "")
+        self.addCleanup(self.page.close)
+        self.page.load_room(path)
+        self.page.resize(950, 430)
+        self.page.show()
+        self.app.processEvents()
+        self.grid = self.page.preview
+        self.live = dict(kind="grid", revision=1, resolution=.5, width=3, height=2,
+                         origin=[-2, 1, 0],
+                         cells=base64.b64encode(zlib.compress(self.grid.cells.tobytes())))
+        self.state = dict(kind="state", ready=True, pose=[-1, 1.1, 0], plan=[], feedback=None,
+                          stamp=time.monotonic())
+
+    def test_free_space_and_origin(self):
+        g = self.grid
+        self.assertTrue(g.free(-1.75, 1.25))
+        for x, y in [(-1.75, 1.75), (-1.25, 1.75), (-2.1, 1.25), (-1, 2)]:
+            self.assertFalse(g.free(x, y))
+        g = Grid(np.zeros((20, 41), dtype=np.int8), .05, [-2, 1, math.pi/2])
+        x, y = g.world(QPointF(10, 15))
+        self.assertAlmostEqual(x, -2.25)
+        self.assertAlmostEqual(y, 1.5)
+        self.assertAlmostEqual(g.pixel(x, y).y(), 15)
+        self.assertAlmostEqual(g.pixel(x, y).x(), 10)
+
+    def test_drag_requires_confirmation_and_clear_on_stale(self):
+        p = self.page
+        c = p.canvas
+        p.proc = Mock()
+        p.write = Mock(return_value=True)
+        p.handle(self.live)
+        p.handle(self.state)
+        pt = c.screen(-1.75, 1.25).toPoint()
+        QTest.mousePress(c, Qt.LeftButton, pos=pt)
+        QTest.mouseRelease(c, Qt.LeftButton, pos=pt + QPointF(0, -30).toPoint())
+        self.assertAlmostEqual(c.goal[2], math.pi/2)
+        self.assertTrue(p.go.isEnabled())
+        p.write.assert_not_called()
+        p.go.click()
+        p.go.click()
+        p.write.assert_called_once_with(cmd="go", goal=c.goal, revision=1)
+        p.cancel.click()
+        self.assertTrue(c.busy)
+        self.assertFalse(p.cancel.isEnabled())
+        p.handle(dict(kind="done", message="导航已取消"))
+        self.assertFalse(c.busy)
+        QTest.mouseClick(c, Qt.LeftButton, pos=pt)
+        p.watch.start(25)
+        QTest.qWait(60)
+        self.assertIsNone(c.pose)
+        self.assertFalse(p.go.isEnabled())
+
+    def test_offline_obstacle_mismatch_and_lock(self):
+        p = self.page
+        c = p.canvas
+        QTest.mouseClick(c, Qt.LeftButton, pos=c.screen(-1.75, 1.25).toPoint())
+        self.assertIsNotNone(c.goal)
+        self.assertFalse(p.go.isEnabled())
+        p.proc = Mock()
+        p.handle(dict(self.live, origin=[0, 0, 0]))
+        p.handle(self.state)
+        self.assertIn("不匹配", p.status.text())
+        p.handle(self.live)
+        p.handle(self.state)
+        QTest.mouseClick(c, Qt.LeftButton, pos=c.screen(-1.75, 1.75).toPoint())
+        self.assertIsNone(c.goal)
+        p.can_drive = lambda: "锁定"
+        QTest.mouseClick(c, Qt.LeftButton, pos=c.screen(-1.75, 1.25).toPoint())
+        self.assertIsNotNone(c.goal)
+        self.assertFalse(p.go.isEnabled())
+        p.handle(dict(self.state, pose=None))
+        self.assertIsNone(c.pose)

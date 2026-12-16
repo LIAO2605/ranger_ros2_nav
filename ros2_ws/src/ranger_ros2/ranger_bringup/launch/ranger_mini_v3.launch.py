@@ -21,6 +21,8 @@ def generate_launch_description():
                                                 description='Base link frame id')
     odom_topic_arg = DeclareLaunchArgument('odom_topic_name', default_value='odom',
                                            description='Odometry topic name')
+    cmd_vel_arg = DeclareLaunchArgument('cmd_vel_topic', default_value='/cmd_vel',
+                                         description='Velocity input from the controller or arbiter')
 
     simulated_robot_arg = DeclareLaunchArgument('simulated_robot', default_value='false',
                                                    description='Whether running with simulator')
@@ -33,6 +35,7 @@ def generate_launch_description():
     ranger_base_node = launch_ros.actions.Node(
         package='ranger_base',
         executable='ranger_base_node',
+        remappings=[('/cmd_vel', LaunchConfiguration('cmd_vel_topic'))],
         output='screen',
         emulate_tty=True,
         parameters=[{
@@ -53,6 +56,7 @@ def generate_launch_description():
         odom_frame_arg,
         base_link_frame_arg,
         odom_topic_arg,
+        cmd_vel_arg,
         simulated_robot_arg,
         publish_odom_tf_arg,
         update_rate_arg,

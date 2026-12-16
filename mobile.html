@@ -1,0 +1,52 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ranger 移动控制台</title>
+<style>
+*{box-sizing:border-box}body{font:16px system-ui;color:#152942;background:#f2f6fc;margin:auto;max-width:620px;padding:20px}
+h1{font-size:23px}small{color:#456684}section{margin:14px 0;padding:18px;background:white;border-radius:16px}
+button,input,select{font:inherit;width:100%;padding:13px;border-radius:10px;border:1px solid #ced9e9;margin:6px 0;background:white;color:inherit}
+button{cursor:pointer;font-weight:600}button:disabled{opacity:.5}.primary{background:#1769e0;color:white}.danger{background:#bc2725;color:white;font-size:19px}
+.pair{display:flex;gap:10px}#status{white-space:pre-line;line-height:1.8}#msg{color:#1769e0;overflow-wrap:anywhere}
+</style><h1>Ranger · 移动控制台</h1>
+<small id="info">请在电脑端「系统中心」查看配对码</small>
+<section id="login"><input id="key" type="password" autocomplete="off" placeholder="本次配对码"><button class="primary" id="connect">连接</button></section>
+<main id="main" hidden>
+<section><div id="status"></div><p id="msg"></p>
+<button class="danger" data-action="estop">软件急停</button>
+<div class="pair"><button data-action="pause">暂停巡航</button><button data-action="resume">继续巡航</button></div>
+<div class="pair"><button data-action="cancel">取消当前任务</button><button data-action="return">返回充电点</button></div></section>
+<section>点位导航<select id="points"></select><button class="primary" data-action="go">前往所选点位</button></section>
+<section>已保存任务<select id="plans"></select><button class="primary" data-action="patrol">开始巡航</button></section>
+<small>关闭页面不会取消任务。解除急停请在电脑端操作。</small></main>
+<script>
+const el=id=>document.getElementById(id);
+let token='',state={},timer;
+function options(id,values){
+ const s=el(id),data=JSON.stringify(values);
+ if(s.dataset.values!==data){s.dataset.values=data;s.replaceChildren(...values.map((v,i)=>new Option(v,i)))}
+}
+async function api(path,cmd){
+ const r=await fetch(path,{method:cmd?'POST':'GET',headers:{Authorization:'Bearer '+token},body:cmd?JSON.stringify(cmd):null,signal:AbortSignal.timeout(3500)});
+ if(!r.ok)throw Error('连接失败，请检查配对码或重新开启远控');return r.json()
+}
+async function refresh(){
+ clearTimeout(timer);
+ try{
+ state=await api('/status');el('login').hidden=true;el('main').hidden=false;
+ el('info').textContent=state.room+' · '+state.battery;
+ el('status').textContent=[state.estop,state.ready,state.task,state.stats,state.dock].join('\n');
+ el('msg').textContent=state.response||'';
+ options('points',state.points);options('plans',state.plans);
+ document.querySelectorAll('[data-action]').forEach(b=>b.disabled=!state.allowed.includes(b.dataset.action));
+ }catch(e){el('info').textContent='连接中断，请核实车辆状态';el('login').hidden=false;el('main').hidden=true;return}
+ timer=setTimeout(refresh,1000)
+}
+el('connect').onclick=()=>{token=el('key').value.trim();el('key').value='';refresh()};
+document.querySelectorAll('[data-action]').forEach(b=>b.onclick=async()=>{
+ let action=b.dataset.action,select=action==='go'?el('points'):action==='patrol'?el('plans'):null;
+ if(['go','patrol','return','resume'].includes(action)&&!confirm(state.room+' · '+b.textContent+' '+(select?select.selectedOptions[0].text:'' )+'？'))return;
+ b.disabled=true;
+ try{await api('/command',{action,index:select?select.selectedIndex:-1,version:state.version});el('msg').textContent='请求已提交，等待反馈'}
+ catch(e){el('msg').textContent='请求未确认，请核实车辆状态'}
+});
+</script></html>

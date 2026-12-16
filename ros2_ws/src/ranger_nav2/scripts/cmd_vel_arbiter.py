@@ -8,6 +8,9 @@ ROS 2 Humble 多源速度仲裁节点。
   - 提供软件急停服务 /cmd_vel_arbiter/set_estop (std_srvs/SetBool)，激活后强制锁死输出 0
 """
 import time
+import math
+import json
+from pathlib import Path
 
 import rclpy
 from rclpy.node import Node
@@ -18,6 +21,19 @@ from std_srvs.srv import SetBool
 
 def clamp(v: float, limit: float) -> float:
     return max(-limit, min(limit, v))
+
+
+def zone_limit(zones, pose):
+    limit = math.inf
+    for ox, oy, angle, left, right, bottom, top, speed in zones:
+        if pose is not None:
+            dx, dy = pose[0]-ox, pose[1]-oy
+            u = dx*math.cos(angle) + dy*math.sin(angle)
+            v = dy*math.cos(angle) - dx*math.sin(angle)
+            if not (left <= u <= right and bottom <= v <= top):
+                continue
+        limit = min(limit, speed)
+    return limit
 
 
 class CmdVelArbiter(Node):
@@ -31,6 +47,18 @@ class CmdVelArbiter(Node):
         self.publish_rate = float(self.get_parameter("publish_rate").value)
         self.timeout_sec = float(self.get_parameter("timeout_sec").value)
 
+        self.declare_parameter("zones_file", "")
+        path = self.get_parameter("zones_file").value
+        self.zones = []
+        self.zone_error = False
+        self.zone_stamp = None
+        if path:
+            from tf2_ros import Buffer, TransformListener
+            self.buffer = Buffer()
+            self.listener = TransformListener(self.buffer, self)
+            self.zone_path = Path(path)
+            self.read_zones()
+            self.create_timer(.3, self.read_zones)
         self.estop_latched = False
         self.last_source = "idle"
 
@@ -61,14 +89,62 @@ class CmdVelArbiter(Node):
             f"cmd_vel_arbiter 已启动: safety > teleop > nav -> {self.output_topic} ({self.publish_rate:.0f}Hz)"
         )
 
+    def read_zones(self):
+        try:
+            info = self.zone_path.stat()
+            stamp = (info.st_ino, info.st_mtime_ns)
+            if stamp == self.zone_stamp:
+                return
+            data = json.loads(self.zone_path.read_text(encoding="utf8"))
+            width, height, res, ox, oy, yaw = data["geometry"]
+            zones = []
+            for rule in data["rules"]:
+                if rule["kind"] != "speed":
+                    continue
+                x, y = rule["a"]
+                u, v = rule["b"]
+                speed = float(rule["limit"])
+                if not (.03 <= speed <= .4 and res > 0 and
+                        all(math.isfinite(t) for t in (x, y, u, v, ox, oy, yaw, res, height))):
+                    raise ValueError("区域参数无效")
+                # Start limiting half a metre before the base centre enters.
+                zones.append((ox, oy, yaw, min(x,u)*res-.5, (max(x,u)+1)*res+.5,
+                              (height-max(y,v)-1)*res-.5, (height-min(y,v))*res+.5, speed))
+            self.zones, self.zone_stamp, self.zone_error = zones, stamp, False
+        except FileNotFoundError:
+            self.zones, self.zone_stamp, self.zone_error = [], None, False
+        except (ValueError, TypeError, OSError, KeyError, OverflowError) as exc:
+            if not self.zone_error:
+                self.get_logger().error(f"限速区读取失败，禁止移动：{exc}")
+            self.zone_error = True
+            self.zone_stamp = None
+
+    def speed_cap(self):
+        if self.zone_error:
+            return 0.
+        if not self.zones:
+            return math.inf
+        from tf2_ros import TransformException
+        pose = None
+        try:
+            tf = self.buffer.lookup_transform("map", "base_link", rclpy.time.Time())
+            if abs(self.get_clock().now().nanoseconds - rclpy.time.Time.from_msg(tf.header.stamp).nanoseconds) < 1_000_000_000:
+                pose = (tf.transform.translation.x, tf.transform.translation.y)
+        except TransformException:
+            pass
+        return zone_limit(self.zones, pose)
+
     def _on_cmd(self, name: str, msg: Twist):
         self.latest[name] = (time.monotonic(), msg)
 
     def _on_set_estop(self, request: SetBool.Request, response: SetBool.Response):
+        if self.estop_latched and not request.data:
+            # 解除时只允许后续新指令参与仲裁，避免沿用锁定期间的缓存。
+            self.latest.clear()
         self.estop_latched = bool(request.data)
         if self.estop_latched:
             self.cmd_pub.publish(Twist())
-            self.get_logger().warn("软件急停已激活：已锁死 /cmd_vel 输出为 0！")
+            self.get_logger().warn(f"软件急停已激活：已锁定 {self.output_topic} 输出为 0！")
             response.message = "Software E-Stop ENGAGED"
         else:
             self.get_logger().info("软件急停已解除。")
@@ -94,6 +170,13 @@ class CmdVelArbiter(Node):
                     out.linear.x = clamp(msg.linear.x, src["max_vx"])
                     out.linear.y = clamp(msg.linear.y, src["max_vy"])
                     out.angular.z = clamp(msg.angular.z, src["max_wz"])
+                    limit = self.speed_cap()
+                    speed = math.hypot(out.linear.x, out.linear.y)
+                    if limit == 0:
+                        out = Twist()
+                    elif speed > limit:
+                        out.linear.x *= limit / speed
+                        out.linear.y *= limit / speed
                     break
 
         if active != self.last_source:
