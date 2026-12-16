@@ -8,7 +8,9 @@ import unittest
 from unittest.mock import patch, Mock
 import yaml
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt5.QtCore import QTimer
+from PyQt5.QtCore import QTimer, Qt
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QPushButton
 import nav_launcher_ui as ui
 from live_map import Grid
 
@@ -45,6 +47,79 @@ class Operations(unittest.TestCase):
     def done(self, result="success"):
         self.m.handle(dict(kind="done", result=result, message=result))
         self.p.tick()
+
+    def open_new(self):
+        self.w.tabs.setCurrentWidget(self.p)
+        self.w.show()
+        QTest.qWait(10)
+        self.click_button(self.p, "新建")
+        self.assertTrue(self.p.new_dialog.isVisible())
+        self.assertFalse(self.p.new_dialog.isModal())
+        self.assertTrue(self.w.btn_estop.isEnabled())
+        self.assertFalse(self.p.start_btn.isEnabled())
+
+    def click_button(self, parent, title):
+        btn = next(b for b in parent.findChildren(QPushButton) if b.text() == title)
+        self.assertTrue(btn.isEnabled())
+        QTest.mouseClick(btn, Qt.LeftButton)
+
+    def test_new_patrol_empty_editor_add_save_and_reload(self):
+        p = self.p
+        p.load_room(self.room)
+        self.open_new()
+        self.assertEqual(p.new_name.text(), "巡航任务 1")
+        p.new_name.setText("  门口巡航  ")
+        self.click_button(p.new_dialog, "创建草稿")
+        self.assertFalse(p.new_dialog.isVisible())
+        self.assertTrue(p.editor.isEnabled())
+        self.assertEqual(p.name.text(), "门口巡航")
+        self.assertIn("未保存", p.saved.placeholderText())
+        self.assertFalse(p.delete_btn.isEnabled())
+        self.click_button(p, "保存任务")
+        self.assertIn("添加", p.notice.text())
+        self.assertFalse(p.path.exists())
+        self.assertEqual(self.c.state()["plans"], [])
+        self.click_button(p, "添加")
+        self.assertIn("第 1 站", p.notice.text())
+        self.click_button(p, "保存任务")
+        self.assertEqual(self.c.state()["plans"], ["门口巡航"])
+        p.load_room(self.room)
+        self.assertEqual(p.saved.currentText(), "门口巡航")
+        self.assertTrue(p.delete_btn.isEnabled())
+        self.assertEqual(len(p.steps), 1)
+        self.assertEqual(p.steps[0][4], 5)
+        self.m.write.assert_not_called()
+
+    def test_new_patrol_cancel_and_invalid_name_keep_changes(self):
+        p = self.p
+        p.name.setText("巡航任务 1")
+        p.store()
+        p.add()
+        p.repeat.setValue(4)
+        self.open_new()
+        self.assertEqual(p.new_name.text(), "巡航任务 2")
+        self.assertIn("未保存", p.new_hint.text())
+        for invalid in ("   ", " 巡航任务 1 ", "长" * 41):
+            p.new_name.setText(invalid)
+            self.assertFalse(p.create_btn.isEnabled())
+        self.click_button(p.new_dialog, "取消")
+        self.assertTrue(p.editor.isEnabled())
+        self.assertEqual(p.saved.currentText(), "巡航任务 1")
+        self.assertEqual(p.repeat.value(), 4)
+        self.assertEqual(len(p.steps), 3)
+        self.assertEqual(len(p.plans["巡航任务 1"]["steps"]), 2)
+
+    def test_new_patrol_closes_on_room_change_or_remote_start(self):
+        p = self.p
+        p.store()
+        self.open_new()
+        p.load_room(self.room)
+        self.assertFalse(p.new_dialog.isVisible())
+        self.open_new()
+        self.assertTrue(p.begin(plan=p.plans["测试"], name="测试"))
+        self.assertFalse(p.new_dialog.isVisible())
+        self.assertFalse(p.editor.isEnabled())
+        self.assertEqual(p.name.text(), "测试")
 
     def test_loops_save_and_order(self):
         p = self.p

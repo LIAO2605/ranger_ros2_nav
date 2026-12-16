@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 from datetime import datetime
 from PyQt5.QtCore import Qt, QTimer, QTime
-from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QListWidget,
+from PyQt5.QtWidgets import (QDialog, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QListWidget,
     QComboBox, QGroupBox, QLineEdit, QMessageBox, QCheckBox, QTimeEdit, QProgressBar)
 from console_common import save, row, button, spin
 
@@ -40,7 +40,8 @@ class Patrol(QWidget):
         self.name.setPlaceholderText("任务名称")
         self.name.setMaxLength(40)
         self.name.setMinimumHeight(36)
-        left.addLayout(row(self.saved, button("新建", self.new), button("删除任务", self.delete)))
+        self.delete_btn = button("删除任务", self.delete)
+        left.addLayout(row(self.saved, button("新建", self.new), self.delete_btn))
         left.addLayout(row(self.name, button("保存任务", self.store, "primary")))
         self.points = QComboBox()
         self.wait = spin(0, 3600, 5, " 秒")
@@ -79,6 +80,7 @@ class Patrol(QWidget):
         layout.setContentsMargins(0, 8, 0, 0)
         layout.addWidget(self.editor, 1)
         layout.addWidget(controls)
+        self._build_new_dialog()
         self.live.completed.connect(self.result)
         self.live.resetting.connect(self.lost)
         self.timer = QTimer(self)
@@ -91,6 +93,8 @@ class Patrol(QWidget):
         return self.mode != "idle"
 
     def load_room(self, folder):
+        if self.new_dialog.isVisible():
+            self.new_dialog.reject()
         self.daily.setChecked(False)
         self.path = Path(folder) / "patrol.json"
         self.plans = {}
@@ -108,9 +112,7 @@ class Patrol(QWidget):
                 self.plans = plans
         except (ValueError, KeyError, TypeError, OSError, OverflowError):
             self.error = True
-        self.saved.clear()
-        self.saved.addItems(self.plans.keys())
-        self.load_selected()
+        self._populate_saved()
         if self.error:
             self.notice.setText("任务文件异常，已禁止覆盖 patrol.json")
 
@@ -119,12 +121,90 @@ class Patrol(QWidget):
         for wp in items:
             self.points.addItem(f'[{wp["id"]}] {point(wp)[0]}', point(wp))
 
+    def _build_new_dialog(self):
+        # Keep the main window's emergency stop accessible while naming a route.
+        self.new_dialog = QDialog(self)
+        self.new_dialog.setWindowTitle("新建巡航任务")
+        self.new_dialog.setMinimumWidth(380)
+        layout = QVBoxLayout(self.new_dialog)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(10)
+        layout.addWidget(QLabel("任务名称"))
+        self.new_name = QLineEdit()
+        self.new_name.setMinimumHeight(36)
+        layout.addWidget(self.new_name)
+        self.new_hint = QLabel()
+        self.new_hint.setWordWrap(True)
+        layout.addWidget(self.new_hint)
+        self.create_btn = button("创建草稿", self._create_draft, "primary")
+        self.create_btn.setDefault(True)
+        layout.addLayout(row(None, button("取消", self.new_dialog.reject), self.create_btn))
+        self.new_name.textChanged.connect(self._validate_name)
+        self.new_dialog.finished.connect(self.controls)
+
+    def _populate_saved(self, name=None):
+        self.saved.clear()
+        self.saved.addItems(self.plans.keys())
+        # With a placeholder, Qt leaves the selection empty even after adding items.
+        if self.plans:
+            self.saved.setCurrentIndex(self.saved.findText(name) if name else 0)
+        self.load_selected()
+
     def new(self):
+        if self.active or self.schedule is not None:
+            return
+        if self.error:
+            self.notice.setText("任务文件异常，请先检查当前房间的 patrol.json")
+            return
+        number = 1
+        while f"巡航任务 {number}" in self.plans or f"巡航任务 {number}" == self.name.text().strip():
+            number += 1
+        self.new_name.setText(f"巡航任务 {number}")
+        self._validate_name()
+        self.new_dialog.show()
+        self.controls()
+        self.new_name.setFocus()
+        self.new_name.selectAll()
+
+    def _validate_name(self):
+        name = self.new_name.text().strip()
+        error = ""
+        if not name:
+            error = "请输入任务名称"
+        elif len(name.encode("utf-16-le")) // 2 > self.name.maxLength():
+            error = "任务名称最多 40 个字符"
+        elif name in self.plans:
+            error = "当前房间已有同名任务，请换一个名称"
+        current = self.saved.currentText()
+        original = self.plans.get(current, {"repeat": 1, "steps": []})
+        dirty = (current != self.name.text().strip() or self.steps != original["steps"]
+                 or self.repeat.value() != original["repeat"])
+        self.create_btn.setEnabled(not error)
+        self.create_btn.setText("放弃修改并新建" if dirty else "创建草稿")
+        self.new_hint.setText(error or ("当前路线有未保存的修改。若要保留，请取消并先保存任务。"
+                                        if dirty else "创建后请选择点位，点击「添加」，再保存任务。"))
+        return not error
+
+    def _create_draft(self):
+        if not self.new_dialog.isVisible() or self.active or self.schedule is not None:
+            return
+        if not self._validate_name():
+            return
+        name = self.new_name.text().strip()
+        self.new_dialog.accept()
         self.saved.setCurrentIndex(-1)
         self.load_selected()
+        self.saved.setPlaceholderText("新任务 · 未保存")
+        self.name.setText(name)
+        self.wait.setValue(5)
+        self.notice.setText("已新建草稿，请选择点位并点击「添加」" if self.points.count()
+                            else "已新建草稿，请先在「点位管理」记录点位")
+        self.points.setFocus()
 
     def load_selected(self):
         name = self.saved.currentText()
+        self.saved.setPlaceholderText("选择已保存任务" if self.plans else "暂无已保存任务")
+        self.delete_btn.setEnabled(bool(name))
         plan = self.plans.get(name, {"repeat": 1, "steps": []})
         self.name.setText(name)
         self.repeat.setValue(plan["repeat"])
@@ -143,17 +223,13 @@ class Patrol(QWidget):
             self.notice.setText(str(exc))
             return
         self.plans = plans
-        self.saved.clear()
-        self.saved.addItems(plans.keys())
-        if name:
-            self.saved.setCurrentText(name)
-        self.load_selected()
+        self._populate_saved(name)
         self.notice.setText("任务已保存" if name else "任务已删除")
 
     def store(self):
         name = self.name.text().strip()
         if not name or not self.steps:
-            self.notice.setText("请填写名称并添加点位")
+            self.notice.setText("请填写任务名称" if not name else "请选择点位并点击「添加」后再保存")
             return
         if name in self.plans and QMessageBox.question(self, "保存", f"覆盖「{name}」？",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
@@ -181,6 +257,7 @@ class Patrol(QWidget):
         if wp:
             self.steps.append([*wp, self.wait.value()])
             self.refresh(len(self.steps)-1)
+            self.notice.setText(f"已添加第 {len(self.steps)} 站，可继续添加或点击「保存任务」")
         else:
             self.notice.setText("请先在点位管理中记录点位")
 
@@ -202,13 +279,18 @@ class Patrol(QWidget):
         if i >= 0:
             self.steps.pop(i)
             self.refresh(i)
+            self.notice.setText(f"剩余 {len(self.steps)} 站，修改后请保存" if self.steps else "请先添加点位")
 
     def controls(self):
         armed = self.schedule is not None
-        self.editor.setEnabled(not self.active and not armed)
-        self.repeat.setEnabled(not self.active and not armed)
+        if (self.active or armed) and self.new_dialog.isVisible():
+            self.new_dialog.reject()
+        naming = self.new_dialog.isVisible()
+        self.editor.setEnabled(not self.active and not armed and not naming)
+        self.repeat.setEnabled(not self.active and not armed and not naming)
+        self.daily.setEnabled(not naming)
         self.clock.setEnabled(not self.active and not armed)
-        self.start_btn.setEnabled(not self.active)
+        self.start_btn.setEnabled(not self.active and not naming)
         self.pause_btn.setText("继续" if self.mode.startswith("paused") else "暂停")
         self.pause_btn.setEnabled(self.mode in ("moving", "waiting", "paused", "paused_wait"))
         self.stop_btn.setEnabled(self.active)
