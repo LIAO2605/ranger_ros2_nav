@@ -1,6 +1,23 @@
-# Ranger Mini 3.0 + Livox Mid-360s ROS 2 Navigation Stack
+# <img src="assets/ranger-nav.png" width="40" alt=""> ROS2 导航控制台 · Ranger Mini 3.0
 
 面向 **AgileX Ranger Mini 3.0** 移动底盘与 **Livox Mid-360s** 3D 激光雷达的 **Ubuntu 22.04 + ROS 2 Humble** 完整建图、定位、自主导航与图形化控制工程。
+
+## 安装桌面版 · Ubuntu 22.04
+
+从 GitHub 下载 ZIP 并解压到要长期保留的目录，或用 Git 克隆仓库。在项目根目录打开终端，使用当前桌面用户运行一次安装脚本。如果已激活 Conda，先执行 `conda deactivate`。
+
+```bash
+bash install_on_new_pc.sh
+```
+
+安装程序会安装依赖、编译 ROS 2 工作区，并创建桌面快捷方式。完成后双击 **ROS2 导航控制台**。如系统提示不信任，请右键图标选择「允许启动」。打开窗口后按 **F1** 查看[操作说明](CONSOLE_GUIDE.md)。
+
+<details>
+<summary>已安装好依赖和工作区，只需恢复图标</summary>
+
+在原安装目录运行 `bash install_on_new_pc.sh --desktop-only`。这会更新桌面和应用菜单中的同名入口，保留地图和现有构建。图标指向安装目录，请保留该目录。
+
+</details>
 
 ## 功能特性
 
@@ -27,7 +44,7 @@
 ```text
 ranger_ros2_nav/
 ├── install_on_new_pc.sh            # 一键安装依赖、编译工作区与生成桌面入口
-├── setup_system.sh                 # 系统依赖、ROS 2 Humble 与 Livox-SDK2 安装脚本
+├── scripts/                        # 安装程序使用的内部脚本
 ├── nav_launcher_ui.py              # PyQt5 桌面一键控制台
 ├── maps/
 │   └── waypoints.example.json      # 点位配置示例
@@ -45,16 +62,6 @@ ranger_ros2_nav/
         └── ranger_nav2/            # Nav2 配置、launch、安全仲裁、轨迹与接口节点
 ```
 
-## 快速安装（Ubuntu 22.04）
-
-```bash
-git clone https://github.com/LIAO2605/ranger_ros2_nav.git
-cd ranger_ros2_nav
-bash install_on_new_pc.sh
-```
-
-> 如主机安装了 Conda，编译和运行 ROS 2 前请先执行 `conda deactivate`。
-
 ## 硬件配置
 
 1. **Livox Mid-360s 网络**：
@@ -69,10 +76,7 @@ bash install_on_new_pc.sh
 
 ## 启动与使用
 
-直接运行图形化控制台：
-```bash
-python3 nav_launcher_ui.py
-```
+双击桌面「ROS2 导航控制台」进入作业页面。
 
 基本工作流：
 1. **建图**：启动 `Livox 雷达驱动 (建图用)` + `FAST-LIO2 3D 建图` → 走一圈 → `保存 3D 点云地图` → `转换为 Nav2 2D 地图`。

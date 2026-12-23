@@ -18,7 +18,7 @@ import time
 from datetime import datetime
 
 from PyQt5.QtCore import QEasingCurve, QPointF, QProcess, QPropertyAnimation, QTimer, Qt, pyqtProperty
-from PyQt5.QtGui import QColor, QFont, QFontDatabase, QPainter, QPainterPath, QTextCursor
+from PyQt5.QtGui import QColor, QFont, QFontDatabase, QPainter, QPainterPath, QIcon, QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
     QComboBox,
@@ -48,6 +48,7 @@ from patrol import Patrol
 from map_rules import RulesPage
 from console_center import Center, preferences
 from console_common import save
+from console_header import ConsoleHeader, ICON
 
 WS_ROOT = os.path.dirname(os.path.abspath(__file__))
 GPU_ENV = (
@@ -79,18 +80,18 @@ QWidget {
 }
 QLabel#pageTitle {
     color: #101828;
-    font-size: 24px;
+    font-size: 19px;
     font-weight: 700;
 }
 QLabel#subTitle {
     color: #667085;
-    font-size: 13px;
+    font-size: 12px;
 }
 QLabel#chip {
     background: #EEF2F7;
     color: #475467;
     border-radius: 12px;
-    padding: 5px 11px;
+    padding: 5px 9px;
     font-size: 13px;
 }
 QLabel#statusBar {
@@ -364,122 +365,6 @@ class AnimatedButton(QPushButton):
         p.end()
 
 
-class PixelSkyBanner(QWidget):
-    """顶部极简像素天空装饰条：缓慢飘动的像素白云、微闪小星星与迷你小太阳。"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedHeight(24)
-        self.tick = 0
-        self.cloud1_x = 40.0
-        self.cloud2_x = 340.0
-        self.cloud3_x = 640.0
-
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self._step)
-        self.timer.start(180)
-
-    def _step(self):
-        self.tick += 1
-        w = max(400, self.width())
-        self.cloud1_x = (self.cloud1_x + 0.9) % (w + 60) - 30
-        self.cloud2_x = (self.cloud2_x + 0.6) % (w + 60) - 30
-        self.cloud3_x = (self.cloud3_x + 1.1) % (w + 60) - 30
-        self.update()
-
-    def _draw_cloud(self, p: QPainter, x: int, y: int, s: int = 3):
-        p.fillRect(x + s, y, 4 * s, s, QColor("#FFFFFF"))
-        p.fillRect(x, y + s, 6 * s, s, QColor("#FFFFFF"))
-        p.fillRect(x + s, y + 2 * s, 4 * s, s, QColor("#E2EEFF"))
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        w = self.width()
-        # 清爽淡蓝顶条
-        p.fillRect(0, 0, w, 24, QColor("#EBF3FF"))
-        p.fillRect(0, 22, w, 2, QColor("#D5E6FF"))
-
-        # 飘动像素白云
-        self._draw_cloud(p, int(self.cloud1_x), 6, 3)
-        self._draw_cloud(p, int(self.cloud2_x), 9, 2)
-        self._draw_cloud(p, int(self.cloud3_x), 5, 3)
-
-        # 微闪像素小星星
-        star_xs = [180, 470, 760]
-        for idx, sx in enumerate(star_xs):
-            if sx < w - 60:
-                col = "#60A5FA" if ((self.tick + idx) % 6 < 3) else "#BFDBFE"
-                p.fillRect(sx, 8, 3, 3, QColor(col))
-                p.fillRect(sx - 3, 11, 9, 3, QColor(col))
-                p.fillRect(sx, 14, 3, 3, QColor(col))
-
-        # 右侧像素小太阳
-        sun_x = w - 34
-        sun_col = "#FBBF24" if (self.tick % 4 < 2) else "#F59E0B"
-        p.fillRect(sun_x + 3, 6, 9, 9, QColor(sun_col))
-        p.fillRect(sun_x + 6, 3, 3, 2, QColor("#FDE68A"))
-        p.fillRect(sun_x + 6, 16, 3, 2, QColor("#FDE68A"))
-        p.fillRect(sun_x, 9, 2, 3, QColor("#FDE68A"))
-        p.fillRect(sun_x + 13, 9, 2, 3, QColor("#FDE68A"))
-        p.end()
-
-
-class PixelAvatarBadge(QWidget):
-    """标题左侧 42x42 像素机器人小头像，会眨眼、天线闪灯，点击会开心跳一下。"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(44, 44)
-        self.tick = 0
-        self.happy = 0
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self._step)
-        self.timer.start(220)
-
-    def mousePressEvent(self, event):
-        self.happy = 8
-        self.update()
-
-    def _step(self):
-        self.tick += 1
-        if self.happy > 0:
-            self.happy -= 1
-        self.update()
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        s = 3
-        # 柔和圆角浅蓝底
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#E8F1FF"))
-        p.drawRoundedRect(1, 1, 42, 42, 10, 10)
-
-        ox, oy = 10, 12 + (-2 if self.happy > 0 else 0)
-        # 顶天线灯
-        lamp = "#38BDF8" if (self.tick % 3 != 0) else "#F43F5E"
-        p.fillRect(ox + 3 * s, oy - 2 * s, 2 * s, s, QColor(lamp))
-        p.fillRect(ox + 3 * s + 1, oy - s, s, s, QColor("#64748B"))
-        # 头部外壳
-        p.fillRect(ox, oy, 8 * s, 6 * s, QColor("#3B82F6"))
-        p.fillRect(ox + s, oy + s, 6 * s, 4 * s, QColor("#EFF6FF"))
-        # 表情眼睛
-        if self.happy > 0:
-            # 开心 ^_^ 眼
-            p.fillRect(ox + 2 * s, oy + 2 * s, s, s, QColor("#2563EB"))
-            p.fillRect(ox + 5 * s, oy + 2 * s, s, s, QColor("#2563EB"))
-            p.fillRect(ox + 3 * s, oy + 4 * s, 2 * s, s, QColor("#F43F5E"))
-        elif self.tick % 14 != 0:
-            p.fillRect(ox + 2 * s, oy + 2 * s, s, 2 * s, QColor("#1E293B"))
-            p.fillRect(ox + 5 * s, oy + 2 * s, s, 2 * s, QColor("#1E293B"))
-            # 腮红
-            p.fillRect(ox + s, oy + 4 * s, s, s, QColor("#FDA4AF"))
-            p.fillRect(ox + 6 * s, oy + 4 * s, s, s, QColor("#FDA4AF"))
-        else:
-            p.fillRect(ox + 2 * s, oy + 3 * s, s, s, QColor("#64748B"))
-            p.fillRect(ox + 5 * s, oy + 3 * s, s, s, QColor("#64748B"))
-        p.end()
-
-
 class PixelMascotStrip(QWidget):
     """底部像素风卡通小队条：像素小车机器人 + 像素小宠 + 仙人掌，支持眨眼、巡逻与点击互动。"""
 
@@ -621,6 +506,7 @@ class NavLauncherWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("移动机器人作业控制台")
+        self.setWindowIcon(QIcon(str(ICON)))
         self.resize(960, 680)
 
         self.processes: dict[str, QProcess] = {}
@@ -706,25 +592,14 @@ class NavLauncherWindow(QMainWindow):
         root.setContentsMargins(24, 10, 24, 14)
         root.setSpacing(10)
 
-        # 顶部像素天空微装饰条
-        self.sky_banner = PixelSkyBanner(self)
-        root.addWidget(self.sky_banner)
-
-        # 顶部标题栏 + 状态胶囊
         header = QHBoxLayout()
-        header.setSpacing(12)
-        self.avatar_badge = PixelAvatarBadge(self)
-        header.addWidget(self.avatar_badge)
-
-        heading = QVBoxLayout()
-        heading.setSpacing(2)
-        title = QLabel("移动机器人作业控制台")
+        header.setSpacing(10)
+        title = QLabel(self.windowTitle())
         title.setObjectName("pageTitle")
-        subtitle = QLabel("Ranger Mini 3.0 · Mid-360s · ROS 2 Humble")
+        header.addWidget(title)
+        subtitle = QLabel("Ranger Mini 3.0   /   Mid-360s   /   ROS 2 Humble")
         subtitle.setObjectName("subTitle")
-        heading.addWidget(title)
-        heading.addWidget(subtitle)
-        header.addLayout(heading)
+        header.addWidget(subtitle)
         header.addStretch(1)
 
         self.lbl_lidar = self._make_chip("雷达 检测中")
@@ -790,6 +665,8 @@ class NavLauncherWindow(QMainWindow):
         self.center = Center(self)
         self.tabs.addTab(self.center, "系统中心")
         root.addWidget(self.tabs, 1)
+        self.header = ConsoleHeader(self, {**self.map_buttons, "刷新": btn_refresh})
+        self.setMenuWidget(self.header)
 
         # 像素卡通小队互动装饰条
         self.mascot_strip = PixelMascotStrip(self)
@@ -951,6 +828,7 @@ class NavLauncherWindow(QMainWindow):
         btn_del.setProperty("danger", True)
         btn_del.clicked.connect(self.delete_current_map)
 
+        self.map_buttons = {"新建房间 / 地图": btn_new, "导出当前房间": btn_export, "导入房间包": btn_import}
         self.room_controls = (self.map_combo, btn_new, btn_del, btn_import)
         r1.addWidget(btn_new)
         r1.addWidget(btn_export)
@@ -981,6 +859,7 @@ class NavLauncherWindow(QMainWindow):
         btn_edit = AnimatedButton("打开 2D 地图修图工具 (去噪 / 画禁行区)")
         btn_edit.clicked.connect(self.open_map_editor)
 
+        self.map_buttons["修图"] = btn_edit
         self.map_edit_controls = (btn_pcd2pgm, btn_edit)
         r3.addWidget(btn_pcd2pgm)
         r3.addWidget(btn_edit)
@@ -2046,7 +1925,10 @@ class NavLauncherWindow(QMainWindow):
 
 
 def main():
+    QApplication.setApplicationName("ROS2_Nav_Launcher")
     app = QApplication(sys.argv)
+    app.setDesktopFileName("ROS2_Nav_Launcher")
+    app.setWindowIcon(QIcon(str(ICON)))
     # 加载随工程自带的「霞鹜文楷 (LXGW WenKai)」中文字体（免系统安装，跨电脑生效）
     font_path = os.path.join(WS_ROOT, "assets", "fonts", "LXGWWenKai-Regular.ttf")
     style = LIGHT_STYLE
