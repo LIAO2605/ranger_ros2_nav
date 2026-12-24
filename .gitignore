@@ -18,6 +18,8 @@ maps/map.yaml
 maps/robot_positions.txt
 maps/topology.yaml
 maps/recorded_path.json
+maps/**/trajectory_*.json
+maps/**/.deleted-*.json
 maps/waypoints.json
 
 # IDE / OS

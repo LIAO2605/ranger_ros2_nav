@@ -25,6 +25,7 @@ class Patrol(QWidget):
         super().__init__()
         self.host, self.live = host, host.live_map
         self.mode = "idle"
+        self.localization_pause = False
         self.plans = {}
         self.steps = []
         self.schedule = None
@@ -331,6 +332,7 @@ class Patrol(QWidget):
             self.host.append_log("任务", reason)
             return False
         self.route = [s.copy() for s in steps]
+        self.localization_pause = False
         self.loops = 1 if dock else (plan["repeat"] if plan else self.repeat.value())
         self.title = "返回充电点" if dock else (name or self.name.text().strip() or "临时巡航")
         self.recharge = bool(dock)
@@ -366,7 +368,11 @@ class Patrol(QWidget):
             return
         if self.mode == "stopping":
             self.finish(self.stop_reason)
-        elif self.mode == "pausing" and state == "canceled":
+        elif (self.mode == "pausing" and state == "canceled") or (
+                state == "localization_lost" and self.mode in ("moving", "pausing")
+                and not self.recharge and self.revision == self.live.revision):
+            if state == "localization_lost":
+                self.localization_pause = True
             self.mode = "paused"
             self.notice.setText("已暂停，继续时重新前往当前点")
             self.controls()
@@ -381,6 +387,13 @@ class Patrol(QWidget):
         else:
             self.finish(message)
 
+    def pause_for_localization(self):
+        if self.active and self.mode != "stopping":
+            self.localization_pause = True
+            if self.mode in ("moving", "waiting"):
+                self.pause()
+            self.notice.setText("定位异常，等待停车确认。重新定位后请手动继续。")
+
     def pause(self):
         if self.mode == "moving":
             self.mode = "pausing"
@@ -394,6 +407,7 @@ class Patrol(QWidget):
             if self.live.blocked():
                 self.notice.setText(self.live.blocked())
                 return
+            self.localization_pause = False
             if self.mode == "paused":
                 self.dispatch()
             else:
@@ -420,6 +434,7 @@ class Patrol(QWidget):
     def finish(self, message, success=False):
         self.host.center.record(self.title, message, time.monotonic()-self.started, success)
         self.mode = "idle"
+        self.localization_pause = False
         self.live.reserved = False
         self.live.update_controls()
         self.notice.setText(message)
@@ -438,6 +453,9 @@ class Patrol(QWidget):
             if not self.begin():
                 self.host.append_log("定时任务", "本次未执行")
         if not self.active:
+            return
+        if (self.localization_pause and self.mode in ("pausing", "paused", "paused_wait")
+                and self.revision == self.live.revision):
             return
         if self.mode != "stopping" and (self.revision != self.live.revision or self.live.blocked()):
             self.stop(self.live.blocked() or "地图变化，任务结束")

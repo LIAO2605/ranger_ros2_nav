@@ -10,6 +10,8 @@
 #include "ranger_base/ranger_messenger.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 
 #include "ranger_base/kinematics_model.hpp"
@@ -188,6 +190,8 @@ void RangerROSMessenger::PublishStateToROS() {
 
   // update odometry
   {
+    // Select the model from the same feedback snapshot as the velocities.
+    motion_mode_ = state.motion_mode_state.motion_mode;
     double dt = (current_time_ - last_time_).seconds();
     UpdateOdometry(state.motion_state.linear_velocity,
                    state.motion_state.angular_velocity,
@@ -210,8 +214,6 @@ void RangerROSMessenger::PublishStateToROS() {
 
   // publish motion mode
   {
-    motion_mode_ = state.motion_mode_state.motion_mode;
-
     ranger_msgs::msg::MotionState motion_msg;
     motion_msg.header.stamp = current_time_;
     motion_msg.motion_mode = state.motion_mode_state.motion_mode;
@@ -298,6 +300,7 @@ void RangerROSMessenger::PublishStateToROS() {
 
 void RangerROSMessenger::UpdateOdometry(double linear, double angular,
                                         double angle, double dt) {
+  if (dt <= 0.0) return;  // A paused or reset clock cannot provide an integration step.
   // update odometry calculations
   if (motion_mode_ == MotionState::MOTION_MODE_DUAL_ACKERMAN) {
     DualAckermanModel::state_type x = {position_x_, position_y_, theta_};
@@ -488,6 +491,7 @@ void RangerROSMessenger::UpdateOdometry(double linear, double angular,
 void RangerROSMessenger::TwistCmdCallback(geometry_msgs::msg::Twist::SharedPtr msg) {
   double steer_cmd;
   double radius;
+  uint8_t requested_mode;
 
   // analyze Twist msg and switch motion_mode
   // check for parking mode, only applicable to RangerMiniV2
@@ -495,30 +499,27 @@ void RangerROSMessenger::TwistCmdCallback(geometry_msgs::msg::Twist::SharedPtr m
     return;
   } else if (msg->linear.y != 0) {
     if (msg->linear.x == 0.0 && robot_type_ == RangerSubType::kRangerMiniV1) {
-      motion_mode_ = MotionState::MOTION_MODE_SIDE_SLIP;
-      robot_->SetMotionMode(MotionState::MOTION_MODE_SIDE_SLIP);
+      requested_mode = MotionState::MOTION_MODE_SIDE_SLIP;
     } else {
-      motion_mode_ = MotionState::MOTION_MODE_PARALLEL;
-      robot_->SetMotionMode(MotionState::MOTION_MODE_PARALLEL);
+      requested_mode = MotionState::MOTION_MODE_PARALLEL;
     }
   } else {
     steer_cmd = CalculateSteeringAngle(*msg, radius);
     // Use minimum turn radius to switch between dual ackerman and spinning mode
     if (radius < robot_params_.min_turn_radius) {
-      motion_mode_ = MotionState::MOTION_MODE_SPINNING;
-      robot_->SetMotionMode(MotionState::MOTION_MODE_SPINNING);
+      requested_mode = MotionState::MOTION_MODE_SPINNING;
     } else {
-      motion_mode_ = MotionState::MOTION_MODE_DUAL_ACKERMAN;
-      robot_->SetMotionMode(MotionState::MOTION_MODE_DUAL_ACKERMAN);
+      requested_mode = MotionState::MOTION_MODE_DUAL_ACKERMAN;
     }
   }
 
   // send motion command to robot
-  switch (motion_mode_) {
+  robot_->SetMotionMode(requested_mode);
+  switch (requested_mode) {
     case MotionState::MOTION_MODE_DUAL_ACKERMAN: {
       // the chassis expects the inner wheel angle
       double phi_i = ConvertCentralAngleToInner(steer_cmd);
-      // zero cmd_vel gives 0/0 radius; std::max/min would turn NaN into -max
+      // Keep non-finite steering out of the clamp.
       if (!std::isfinite(phi_i)) phi_i = 0.0;
       phi_i = std::max(-robot_params_.max_steer_angle_ackermann,
                        std::min(phi_i, robot_params_.max_steer_angle_ackermann));
@@ -528,7 +529,7 @@ void RangerROSMessenger::TwistCmdCallback(geometry_msgs::msg::Twist::SharedPtr m
       break;
     }
     case MotionState::MOTION_MODE_PARALLEL: {
-      steer_cmd = atan(msg->linear.y / msg->linear.x);
+      steer_cmd = msg->linear.x == 0.0 ? M_PI / 2.0 : std::atan(msg->linear.y / msg->linear.x);
 
       static double last_nonzero_x = 1.0; 
       
@@ -602,17 +603,16 @@ double RangerROSMessenger::CalculateSteeringAngle(geometry_msgs::msg::Twist msg,
   double linear = std::abs(msg.linear.x);
   double angular = std::abs(msg.angular.z);
 
+  if (angular == 0.0) {
+    // Straight and stop commands both use dual Ackermann with zero steering.
+    radius = std::numeric_limits<double>::infinity();
+    return 0.0;
+  }
+
   // Circular motion
   radius = linear / angular;
   int k = (msg.angular.z * msg.linear.x) >= 0 ? 1.0 : -1.0;
-
-  double l, w, phi_i, x;
-  l = robot_params_.wheelbase;
-  w = robot_params_.track;
-  x = sqrt(radius * radius + (l / 2) * (l / 2));
-  //phi_i = atan((l / 2) / (x - w / 2));
-  phi_i = atan((l / 2) / radius);
-  return k * phi_i;
+  return k * std::atan2(robot_params_.wheelbase / 2.0, radius);
 }
 
 double RangerROSMessenger::ConvertInnerAngleToCentral(double angle) {

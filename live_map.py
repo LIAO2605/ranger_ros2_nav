@@ -10,10 +10,10 @@ import zlib
 
 import numpy as np
 import yaml
-from PyQt5.QtCore import QPointF, QProcess, QRectF, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QPointF, QProcess, QRectF, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
-    QGroupBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
+    QDoubleSpinBox, QGroupBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
 
@@ -91,6 +91,7 @@ class MapCanvas(QWidget):
         self.setMinimumSize(360, 240)
         self.setCursor(Qt.CrossCursor)
         self.trail = deque(maxlen=1200)
+        self.recorded = []
         self.overlay = None
         self.follow = self.busy = False
         self.set_grid(None)
@@ -120,6 +121,18 @@ class MapCanvas(QWidget):
         if zoom > 1.3:
             self.zoom = min(zoom, 5)
             self.center = box.center()
+
+    def focus_recording(self):
+        if not self.grid or not self.recorded or self.follow:
+            return
+        bounds = QPolygonF([self.grid.pixel(x, y) for x, y, _ in self.recorded]).boundingRect()
+        self.initial_view = False
+        self.center = bounds.center()
+        self.zoom = 1.
+        width = max(bounds.width(), 3. / self.grid.res)
+        height = max(bounds.height(), 2. / self.grid.res)
+        self.zoom = max(1., min(32., .68 * min(self.width()/width, self.height()/height)/self.scale()))
+        self.update()
 
     def scale(self):
         return self.zoom * min((self.width()-24)/self.grid.w, (self.height()-24)/self.grid.h)
@@ -209,10 +222,22 @@ class MapCanvas(QWidget):
             painter.scale(scale, scale)
             self.overlay(painter)
             painter.restore()
-        for points, color, style in ((self.trail, "#13866b", Qt.DashLine), (self.plan, "#1769e0", Qt.SolidLine)):
-            if len(points) > 1:
-                painter.setPen(QPen(QColor(color), 3, style, Qt.RoundCap, Qt.RoundJoin))
-                painter.drawPolyline(QPolygonF([self.screen(x, y) for x, y in points]))
+        if len(self.trail) > 1:
+            painter.setPen(QPen(QColor("#13866b"), 3, Qt.DashLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.drawPolyline(QPolygonF([self.screen(x, y) for x, y in self.trail]))
+        if self.recorded:
+            path = QPolygonF([self.screen(x, y) for x, y, _ in self.recorded])
+            painter.setPen(QPen(QColor("#903dec"), 5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.drawPolyline(path)
+            for point, text in ((path.first(), "起"), (path.last(), "终")):
+                painter.setPen(QPen(Qt.white, 2))
+                painter.setBrush(QColor("#7837bd"))
+                painter.drawEllipse(point, 12, 12)
+                painter.drawText(QRectF(point.x()-12, point.y()-12, 24, 24), Qt.AlignCenter, text)
+            painter.setBrush(Qt.NoBrush)
+        if len(self.plan) > 1:
+            painter.setPen(QPen(QColor("#1769e0"), 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.drawPolyline(QPolygonF([self.screen(x, y) for x, y in self.plan]))
         for pose, color in ((self.goal, "#e46b12"), (self.pose, "#1159ca")):
             if pose is None:
                 continue
@@ -235,6 +260,9 @@ class MapCanvas(QWidget):
 
 
 class LiveMapPage(QWidget):
+    sampled = pyqtSignal()
+    grid_changed = pyqtSignal()
+    localization_changed = pyqtSignal(str, str)
     log = pyqtSignal(str)
     started = pyqtSignal()
     completed = pyqtSignal(str, str)
@@ -245,6 +273,8 @@ class LiveMapPage(QWidget):
     def __init__(self, can_drive):
         super().__init__()
         self.can_drive = can_drive
+        self.auto_pause = True
+        self.distance_limit = .03
         self.proc = None
         self.watch = QTimer(self)
         self.watch.setSingleShot(True)
@@ -270,8 +300,12 @@ class LiveMapPage(QWidget):
         top.addWidget(self.fit_btn)
         view = QVBoxLayout()
         view.addLayout(top)
+        self.track_bar = QWidget()
+        QHBoxLayout(self.track_bar).setContentsMargins(0, 0, 0, 0)
+        self.track_bar.hide()
+        view.addWidget(self.track_bar)
         view.addWidget(self.canvas, 1)
-        view.addWidget(QLabel("左键选点或拖动定向   ·   右键平移   ·   滚轮缩放"))
+        view.addWidget(QLabel("单击沿用当前朝向，拖动指定车头方向   ·   右键平移   ·   滚轮缩放"))
         panel = QGroupBox("导航任务")
         panel.setFixedWidth(250)
         side = QVBoxLayout(panel)
@@ -293,12 +327,26 @@ class LiveMapPage(QWidget):
             label.setStyleSheet(f"color:{color};font-weight:bold")
             side.addWidget(label)
             side.addWidget(value)
-        side.addSpacing(6)
+        direction = QHBoxLayout()
+        direction.addWidget(QLabel("车头朝向"))
+        self.heading = QDoubleSpinBox()
+        self.heading.setRange(-180, 180)
+        self.heading.setDecimals(1)
+        self.heading.setSuffix("°")
+        self.heading.setWrapping(True)
+        self.heading.setKeyboardTracking(False)
+        self.heading.setMinimumHeight(32)
+        self.heading.setToolTip("地图坐标系中，0° 沿 X 正方向，90° 沿 Y 正方向。逆时针为正。")
+        self.heading.valueChanged.connect(self.change_heading)
+        self._displayed_goal = None
+        direction.addWidget(self.heading, 1)
+        side.addLayout(direction)
         side.addWidget(self.task)
         side.addWidget(self.stats)
         side.addStretch()
-        side.addWidget(QLabel('<span style="color:#1769e0">━ 规划路径</span>　'
-                              '<span style="color:#13866b">┄ 行驶轨迹</span>'))
+        side.addWidget(QLabel('<span style="color:#1769e0">━ 规划</span>　'
+                              '<span style="color:#13866b">┄ 已走</span>　'
+                              '<span style="color:#7837bd">━ 录制</span>'))
         side.addWidget(self.go)
         side.addWidget(self.cancel)
         layout = QHBoxLayout(self)
@@ -334,7 +382,9 @@ class LiveMapPage(QWidget):
 
     def reset(self):
         self.resetting.emit()
+        self.route_active = False
         self.rates = {}
+        self.guard = {}
         self.watch.stop()
         self.reply_timer.stop()
         self.ready = self.canceling = self.canvas.busy = False
@@ -355,7 +405,9 @@ class LiveMapPage(QWidget):
         proc.finished.connect(lambda *_: self.disconnected(proc))
         proc.errorOccurred.connect(lambda err: self.disconnected(proc) if err == QProcess.FailedToStart else None)
         script = shlex.quote(str(Path(__file__).with_name("nav_map_client.py")))
-        proc.start("bash", ["-lc", f"source /opt/ros/humble/setup.bash && exec /usr/bin/python3 -u {script}"])
+        proc.start("bash", ["-lc", f"source /opt/ros/humble/setup.bash && exec /usr/bin/python3 -u {script} "
+                           f"--ros-args -p localization_auto_pause:={str(self.auto_pause).lower()} "
+                           f"-p distance_limit:={self.distance_limit}"])
 
     def disconnected(self, proc):
         if self.proc is not proc:
@@ -406,6 +458,9 @@ class LiveMapPage(QWidget):
                 self.canvas.set_grid(live)
                 if not self.canvas.busy:
                     self.task.setText("等待选择目标")
+            self.grid_changed.emit()
+        elif kind == "guard":
+            self.guard = event["guard"]
         elif kind == "state":
             age = time.monotonic() - event["stamp"]
             if age > 1:
@@ -413,15 +468,24 @@ class LiveMapPage(QWidget):
             self.watch.start(max(1, round(1200 - 1000*age)))
             self.ready = event["ready"]
             self.rates = event.get("rates", {})
+            self.guard = event.get("guard", {})
             if self.revision is not None:
                 self.canvas.set_pose(event["pose"])
                 self.canvas.plan = event["plan"]
+                self.sampled.emit()
             if self.canvas.busy:
                 self.show_stats(event["feedback"])
+                fb = event["feedback"]
+                if (self.route_active and fb and "remaining" in fb and not self.canceling
+                        and self.task.text().startswith("轨迹回放中")):
+                    self.task.setText(f"轨迹回放中 · 还剩 {fb['remaining']}/{fb['total']} 点")
         elif kind == "accepted":
             if not self.canceling:
                 self.reply_timer.stop()
-                self.task.setText("导航中")
+                self.task.setText("轨迹回放中" if self.route_active else "导航中")
+        elif kind == "align_check":
+            if not self.canceling:
+                self.task.setText("正在核对停车后的位置和朝向")
         elif kind == "cancel_rejected":
             self.reply_timer.stop()
             self.canceling = False
@@ -430,9 +494,16 @@ class LiveMapPage(QWidget):
             self.reply_timer.stop()
             self.canvas.busy = self.canceling = False
             self.canvas.plan = []
-            self.canvas.goal = None
+            paused = self.auto_pause and not self.reserved and (
+                event.get("result") == "localization_lost" or
+                (event.get("result") == "canceled" and self.guard.get("state") in ("lost", "offline")))
+            if not paused or self.route_active:
+                self.canvas.goal = None
             self.canvas.update()
-            self.task.setText(event["message"])
+            paused_text = ("轨迹已暂停，重新定位后请重新回放" if self.route_active
+                           else "导航暂停，重新定位后可再次点击开始导航")
+            self.route_active = False
+            self.task.setText(paused_text if paused else event["message"])
             self.show_stats(None)
             self.log.emit(event["message"])
             self.completed.emit(event.get("result", "failed"), event["message"])
@@ -442,6 +513,7 @@ class LiveMapPage(QWidget):
         self.canvas.set_pose(None)
         self.canvas.plan = []
         self.ready = False
+        self.guard = {}
         self.show_stats(None)
         if self.canvas.busy:
             self.task.setText("反馈中断，请核实任务状态")
@@ -468,6 +540,28 @@ class LiveMapPage(QWidget):
             self.show_stats(None)
         self.update_controls()
 
+    def change_heading(self, degrees):
+        c = self.canvas
+        if c.goal is not None and not c.busy and not self.reserved and c.drag is None:
+            c.goal = (*c.goal[:2], math.radians(degrees))
+            c.update()
+            self.on_selection()
+
+    def localization_text(self):
+        report = self.guard
+        prefix = "" if self.auto_pause else "仅提醒 · "
+        if not report or time.monotonic() - report.get("stamp", 0) > .85:
+            return prefix + "未收到定位监测反馈"
+        score = report.get("score")
+        label = report.get("message", "等待定位")
+        if label == "定位监测通信中断":
+            label = "定位监测通信曾中断"
+        if score is not None:
+            label += (f"，当前匹配 {score:.0%}" if report.get("state") == "lost" else f" {score:.0%}")
+        if report.get("ready"):
+            label += f"   ·   到点容差 {report['distance_limit']*100:.0f} 厘米"
+        return prefix + label
+
     def blocked(self):
         if not self.proc:
             return "离线预览 · 请启动 Nav2" if self.preview else "暂无地图"
@@ -477,6 +571,8 @@ class LiveMapPage(QWidget):
             return "等待 Nav2 地图"
         if not self.watch.isActive():
             return "地图连接无反馈"
+        if self.auto_pause and (not self.guard.get("ready") or time.monotonic() - self.guard.get("stamp", 0) > .85):
+            return self.localization_text()
         if not self.canvas.pose:
             return "等待定位 · 请先确认初始位姿"
         if not self.ready:
@@ -486,32 +582,60 @@ class LiveMapPage(QWidget):
     def update_controls(self):
         reason = self.blocked()
         c = self.canvas
-        self.status.setText(reason or "实时地图 · 位姿已更新")
+        state = self.guard.get("state", "offline")
+        if time.monotonic() - self.guard.get("stamp", 0) > .85:
+            state = "offline"
+        if not self.auto_pause and state != "valid":
+            state = "advisory"
+        self.localization_changed.emit(state if self.proc else "off", self.localization_text())
+        self.status.setText(reason or self.localization_text())
         self.follow_btn.setEnabled(c.pose is not None or c.follow)
         self.fit_btn.setEnabled(c.grid is not None)
-        for label, pose in ((self.robot, c.pose), (self.target, c.goal)):
-            label.setText(f"{pose[0]:.2f}, {pose[1]:.2f} m   {math.degrees(pose[2]):.0f}°" if pose else "—")
+        self.robot.setText(f"{c.pose[0]:.2f}, {c.pose[1]:.2f} m   {math.degrees(c.pose[2]):.1f}°"
+                           if c.pose else "—")
+        self.target.setText(f"{c.goal[0]:.2f}, {c.goal[1]:.2f} m" if c.goal else "—")
+        if self._displayed_goal != c.goal:
+            self._displayed_goal = c.goal
+            with QSignalBlocker(self.heading):
+                self.heading.setValue(math.degrees(math.remainder(c.goal[2], 2*math.pi)) if c.goal else 0)
+        self.heading.setEnabled(c.goal is not None and c.drag is None and not c.busy and not self.reserved)
         self.go.setEnabled(not self.reserved and not reason and not c.busy and c.goal is not None and c.drag is None)
         self.cancel.setEnabled((c.busy or self.reserved) and not self.canceling)
 
     def write(self, **cmd):
+        if cmd.get("cmd") == "go" or (cmd.get("cmd") == "dock" and cmd.get("action") == "start"):
+            cmd.update(epoch=self.guard.get("epoch"), revision=self.revision)
         line = json.dumps(dict(cmd, stamp=time.monotonic())) + "\n"
         if not self.proc or self.proc.state() != QProcess.Running or self.proc.write(line.encode()) < 0:
             self.log.emit("地图客户端未连接，请核实车辆状态")
             return False
         return True
 
+    def start_route(self, points):
+        if not points or self.canvas.busy or self.reserved or self.blocked():
+            return False
+        return self._submit(dict(route=points, goal=points[-1]))
+
     def start_goal(self, owned=False):
         if self.reserved and not owned:
             return False
         c = self.canvas
+        if not owned and self.heading.isEnabled() and c.goal == self._displayed_goal:
+            self.heading.interpretText()
         if c.busy or not c.goal or c.drag is not None or self.blocked():
             self.update_controls()
             return
         if not c.grid.free(*c.goal[:2]):
             self.task.setText("请选择地图内的空闲区域")
             return
-        if self.write(cmd="go", revision=self.revision, goal=c.goal):
+        return self._submit(dict(goal=c.goal), owned)
+
+    def _submit(self, target, owned=False):
+        c = self.canvas
+        if self.write(cmd="go", revision=self.revision, **target):
+            self.route_active = "route" in target
+            c.goal = target["goal"]
+            c.drag = None
             c.busy = True
             self.started.emit()
             c.plan = []

@@ -200,15 +200,28 @@ class RulesPage(QWidget):
         self.reload()
         if self.error:
             raise ValueError(self.error)
-        if not self.canvas.rules:
+        fine = self.host.cfg.get("fine_position") is True
+        if not self.canvas.rules and not fine:
             return source, None
+        out = Path(self.work.name)
+        cfg = yaml.safe_load(Path(params).read_text())
+        local = cfg["local_costmap"]["local_costmap"]["ros__parameters"]
+        if fine:
+            controller = cfg["controller_server"]["ros__parameters"]
+            controller["general_goal_checker"]["xy_goal_tolerance"] = 0.01
+            controller["FollowPath"]["xy_goal_tolerance"] = 0.01
+            controller["FollowPath"]["vx_samples"] = 61
+            local["resolution"] = 0.01
+            cfg["ranger_localization_guard"]["ros__parameters"]["distance_limit"] = 0.01
+        if not self.canvas.rules:
+            (out/"params.yaml").write_text(yaml.safe_dump(cfg))
+            return source, str(out/"params.yaml")
         spec = yaml.safe_load(Path(source).read_text(encoding="utf8"))
         if [float(spec["resolution"]), *map(float, spec["origin"])] != self.geometry()[2:]:
             raise ValueError("地图原点或分辨率已变化，请重新选择房间")
         image = QImage(str(Path(source).parent / spec["image"])).convertToFormat(QImage.Format_RGB32)
         if image.isNull() or (image.width(), image.height()) != tuple(self.geometry()[:2]):
             raise ValueError("源地图已变化，请重新选择房间")
-        out = Path(self.work.name)
         p = QPainter(image)
         for rule in self.canvas.rules:
             draw(p, rule, raster=True)
@@ -219,8 +232,6 @@ class RulesPage(QWidget):
             raise OSError("生成导航地图失败")
         spec["image"] = "map.png"
         (out/"map.yaml").write_text(yaml.safe_dump(spec))
-        cfg = yaml.safe_load(Path(params).read_text())
-        local = cfg["local_costmap"]["local_costmap"]["ros__parameters"]
         if "static_layer" not in local["plugins"]:
             local["plugins"].insert(0, "static_layer")
             local["static_layer"] = {"plugin": "nav2_costmap_2d::StaticLayer",

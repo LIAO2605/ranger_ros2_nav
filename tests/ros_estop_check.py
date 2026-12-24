@@ -13,6 +13,7 @@ sys.path[:0] = [str(root), str(root / "ros2_ws/src/ranger_nav2/scripts")]
 
 import rclpy
 from geometry_msgs.msg import Twist
+from std_msgs.msg import String
 from cmd_vel_arbiter import CmdVelArbiter
 import nav_launcher_ui as ui
 
@@ -23,11 +24,13 @@ def main(tmp):
     prefix = "/console_test_" + str(os.getpid())
     args = ["--ros-args"]
     for name in ("cmd_vel_arbiter/set_estop", "cmd_vel_arbiter/active_source",
-                 "cmd_vel/teleop", "cmd_vel/nav", "cmd_vel/safety", "tf", "tf_static", "cmd_vel"):
+                 "cmd_vel/teleop", "cmd_vel/nav", "cmd_vel/safety", "tf", "tf_static", "cmd_vel",
+                 "ranger/localization_guard", "cmd_vel_arbiter/guard_timeout"):
         args.extend(["-r", f"/{name}:={prefix}/{name}"])
     zones = Path(tmp) / "zones.json"
+    advisory = "--advisory" in sys.argv
     rclpy.init(args=args + ["-p", f"zones_file:={zones}", "-r", f"/cmd_vel_nav:={prefix}/cmd_vel",
-                            "-p", f"output_topic:={prefix}/arbitrated"])
+                            "-p", f"output_topic:={prefix}/arbitrated", "-p", f"require_localization:={str(not advisory).lower()}"])
     arbiter = CmdVelArbiter()
     app = ui.QApplication([])
     with patch.object(ui.NavLauncherWindow, "_start_status_timer"), \
@@ -40,6 +43,13 @@ def main(tmp):
     arbiter.create_subscription(Twist, prefix + "/arbitrated", lambda msg: output.append(msg.linear.x), 1)
     nav = arbiter.create_publisher(Twist, prefix + "/cmd_vel", 1)
     teleop = arbiter.create_publisher(Twist, prefix + "/cmd_vel/teleop", 1)
+    guard = arbiter.create_publisher(String, prefix + "/ranger/localization_guard", 1)
+    report = dict(ready=False, state="checking", epoch=1)
+
+    def heartbeat():
+        guard.publish(String(data=json.dumps(dict(report, stamp=time.monotonic()))))
+
+    heart = arbiter.create_timer(.1, heartbeat)
 
     def wait_until(condition, timeout=4):
         deadline = time.monotonic() + timeout
@@ -63,7 +73,34 @@ def main(tmp):
 
     try:
         wait_until(w._arbiter_ready)
-        drive(nav, 0.12, 0.12)
+        if advisory:
+            report.update(ready=False, state="lost")
+            drive(nav, 0.12, 0.12)
+            heart.cancel()
+            lost_at = time.monotonic()
+            wait_until(lambda: time.monotonic() - lost_at > .8)
+            drive(nav, 0.12, 0.12)
+            print("PASS: advisory mode allows navigation after lost and missing guard heartbeat")
+        else:
+            drive(nav, 0.12, 0.)
+            report.update(ready=True, state="valid")
+            drive(nav, 0.12, 0.12)
+            report.update(ready=False, state="lost")
+            wait_until(lambda: not arbiter.guard_until)
+            drive(nav, 0.12, 0.)
+            report.update(ready=True, state="valid")
+            drive(nav, 0.12, 0.)
+            arbiter._on_guard(String(data=json.dumps(dict(report, epoch=0, stamp=time.monotonic()))))
+            assert not arbiter.guard_until
+            report.update(ready=True, state="valid", epoch=2)
+            drive(nav, 0.12, 0.12)
+            heart.cancel()
+            wait_until(lambda: arbiter.expired_epoch == 2)
+            heart.reset()
+            drive(nav, 0.12, 0.)
+            report.update(epoch=3)
+            drive(nav, 0.12, 0.12)
+            print("PASS: navigation inhibited on mismatch and stale guard, new localization required")
         drive(teleop, 0.13, 0.13)
         w.btn_estop.click()
         wait_until(lambda: w.btn_release.isEnabled())

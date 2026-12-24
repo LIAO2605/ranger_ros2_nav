@@ -44,6 +44,7 @@ from PyQt5.QtWidgets import (
 
 from pathlib import Path
 from live_map import LiveMapPage
+from trajectory import TrajectoryPanel
 from patrol import Patrol
 from map_rules import RulesPage
 from console_center import Center, preferences
@@ -68,7 +69,7 @@ MAP_EDITOR_SCRIPT = f"{WS_ROOT}/map_editor_ui.py"
 MAPS_DIR = os.path.expanduser("~/maps")
 BASE_LAUNCH = f"{WS_ROOT}/ros2_ws/src/ranger_ros2/ranger_bringup/launch/ranger_mini_v3.launch.py"
 ARBITER_OUTPUT = "/cmd_vel/arbitrated"
-ROOM_SERVICES = {"nav2", "fast_lio", "pose_saver", "path_record", "path_play", "path_play_rev", "tcp_bridge"}
+ROOM_SERVICES = {"nav2", "fast_lio", "pose_saver", "tcp_bridge"}
 
 
 LIGHT_STYLE = """
@@ -534,6 +535,7 @@ class NavLauncherWindow(QMainWindow):
 
         self.console_dir = Path(MAPS_DIR)/".console"
         self.cfg = preferences(self.console_dir)
+        self.auto_pause = self.cfg["localization_auto_pause"]
         self._init_service_specs()
         self._build_ui()
         self._refresh_map_list()
@@ -541,6 +543,12 @@ class NavLauncherWindow(QMainWindow):
         self._init_estop()
 
     def _init_service_specs(self):
+        # Keep the running arbiter, Nav2 guard and UI client on one policy.
+        # Saving a preference never releases a running or paused task.
+        requested = self.cfg["localization_auto_pause"]
+        if (not self._pending_start and self.estop_active is None
+                and not any(self._running(k) for k in ("arbiter", "nav2", "ranger_base"))):
+            self.auto_pause = requested
         self.lidar_config = Path(WS_ROOT)/"ros2_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID360s_config.json"
         livox_cfg = shlex.quote(str(self.console_dir/"livox.json"))
         zone_file = shlex.quote(os.path.join(MAPS_DIR, "current", "zones.json"))
@@ -557,14 +565,12 @@ class NavLauncherWindow(QMainWindow):
                 f"{ROS_SETUP} && exec flock -n -F "
                 '"${XDG_RUNTIME_DIR:-$HOME}/.ranger-arbiter-${ROS_DOMAIN_ID:-0}.lock" '
                 "ros2 run ranger_nav2 cmd_vel_arbiter.py "
-                f"--ros-args -p zones_file:={zone_file} -p output_topic:={ARBITER_OUTPUT} -r /cmd_vel_nav:=/cmd_vel"
+                f"--ros-args -p zones_file:={zone_file} -p output_topic:={ARBITER_OUTPUT} "
+                f"-p require_localization:={str(requested).lower()} -r /cmd_vel_nav:=/cmd_vel"
             ),
             "fast_lio": f"{ROS_SETUP} && exec ros2 launch fast_lio mapping.launch.py config_file:=mid360.yaml",
             "nav2": "",
             "pose_saver": "",
-            "path_record": "",
-            "path_play": "",
-            "path_play_rev": "",
             "bag_record": "",
             "tcp_bridge": "",
         }
@@ -646,12 +652,18 @@ class NavLauncherWindow(QMainWindow):
         room_bar.addWidget(self.btn_release)
         room_bar.addWidget(self.btn_estop)
         root.addLayout(room_bar)
+        self.localization_banner = QLabel()
+        self.localization_banner.setWordWrap(True)
+        self.localization_banner.hide()
+        self._localization_state = "off"
+        root.addWidget(self.localization_banner)
 
         # 主功能标签页（按作业流程分页）
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_nav_page(), "导航作业")
         self.live_map = LiveMapPage(self._navigation_blocked)
+        self.tabs.addTab(self._build_nav_page(), "导航作业")
         self.live_map.log.connect(lambda message: self.append_log("实时地图", message))
+        self.live_map.localization_changed.connect(self._localization_changed)
         self.tabs.addTab(self.live_map, "实时地图")
         self.patrol = Patrol(self)
         self.tabs.addTab(self.patrol, "多点巡航")
@@ -730,17 +742,43 @@ class NavLauncherWindow(QMainWindow):
         g2.addWidget(self._make_service_btn("pose_saver", "开启自动记录位姿", "自动记录位姿 运行中"), 1, 2, 1, 2)
         layout.addWidget(grp_quick)
 
-        # 3. 自定义轨迹
-        grp_path = QGroupBox("3  自定义轨迹录制与回放")
-        g3 = QHBoxLayout(grp_path)
-        g3.setSpacing(10)
-        g3.addWidget(self._make_service_btn("path_record", "开始录制轨迹", "正在录制轨迹 (点击保存)"))
-        g3.addWidget(self._make_service_btn("path_play", "沿录制轨迹回放", "正在回放轨迹 (点击停止)", primary=True))
-        g3.addWidget(self._make_service_btn("path_play_rev", "反向回放 (原路返回)", "正在反向回放 (点击停止)"))
-        layout.addWidget(grp_path)
+        self.trajectories = TrajectoryPanel(self)
+        layout.addWidget(self.trajectories)
 
         layout.addStretch(1)
         return page
+
+    def _localization_changed(self, state, text):
+        previous = self._localization_state
+        self._localization_state = state
+        alert = state in ("lost", "offline", "stopping")
+        label = self.localization_banner
+        if state in ("off", "valid"):
+            label.hide()
+            if state == "valid" and previous not in ("valid", "warning"):
+                self.append_log("定位", text + "，请核实车头后下发新目标。")
+            return
+        if state == "lost":
+            text = f"导航暂停 · {text}。确认停稳后，用 RViz 的 2D Pose Estimate 重新定位，再发新目标。"
+        elif state == "offline":
+            text = "等待定位监测连接，暂不允许自主导航。"
+        elif state == "waiting":
+            text += "。请用 RViz 的 2D Pose Estimate 设置实际位置与朝向。"
+        if previous != state:
+            colors = "background:#fff0ed;color:#aa2417" if alert else "background:#fff6df;color:#854700"
+            label.setStyleSheet(colors + ";padding:6px 10px;border-radius:6px;font-weight:bold")
+            if alert:
+                self.append_log("定位", text)
+            if state == "lost" or (state == "offline" and previous in ("valid", "warning")):
+                self.patrol.daily.setChecked(False)
+                self.center.auto.setChecked(False)
+                self.center.abort_return()
+                if not self.patrol.active:
+                    self.live_map.cancel_goal()
+                elif not self.patrol.recharge:
+                    self.patrol.pause_for_localization()
+        label.setText(text)
+        label.show()
 
     def _cancel_navigation(self):
         if self.patrol.active:
@@ -757,8 +795,6 @@ class NavLauncherWindow(QMainWindow):
             return "仲裁锁定或状态未知"
         if not self._arbiter_ready():
             return "等待安全仲裁反馈和速度话题就绪"
-        if self._running("path_play") or self._running("path_play_rev"):
-            return "轨迹回放中"
         return ""
 
     def _build_points_page(self) -> QWidget:
@@ -1025,6 +1061,7 @@ class NavLauncherWindow(QMainWindow):
         self.rules.load(self.current_map_dir(), self.live_map.preview)
         self.patrol.load_room(self.current_map_dir())
         self.center.load_room(self.current_map_dir())
+        self.trajectories.load_room(self.current_map_dir())
         self._refresh_waypoint_list()
 
     def create_new_map(self):
@@ -1072,7 +1109,7 @@ class NavLauncherWindow(QMainWindow):
             with tarfile.open(out_path, "w:gz") as tar:
                 for fn in os.listdir(src_dir):
                     full = os.path.join(src_dir, fn)
-                    if os.path.isfile(full):
+                    if os.path.isfile(full) and not fn.startswith(".deleted-"):
                         tar.add(full, arcname=os.path.join(name, fn))
             self.append_log("导出", f"已导出房间 [{name}] -> {out_path}")
             QMessageBox.information(self, "导出成功", f"已导出到：\n{out_path}")
@@ -1206,7 +1243,7 @@ class NavLauncherWindow(QMainWindow):
             self._set_chip_style(self.lbl_map, f"{name} 未转2D", "warn")
 
     def _update_mascot(self):
-        patrolling = any(self._running(k) for k in ("nav2", "fast_lio", "path_play", "path_play_rev"))
+        patrolling = any(self._running(k) for k in ("nav2", "fast_lio"))
         low_bat = "低电量" in self.lbl_battery.text()
         self.mascot_strip.set_state(patrolling=patrolling, estop=bool(self.estop_active), low_battery=low_bat)
 
@@ -1335,10 +1372,6 @@ class NavLauncherWindow(QMainWindow):
             if self._running(other):
                 self.stop_service(other)
 
-        if key in ("path_play", "path_play_rev") and (
-                self.live_map.canvas.busy or self.patrol.active or self.center.docking or self.center.charging):
-            self.append_log("轨迹回放", "请先结束实时地图导航任务。")
-            return
         if key == "nav2" and not self.service_buttons[key][0].isEnabled():
             return
         if key == "nav2" and not os.path.exists(self.current_map_yaml()):
@@ -1359,6 +1392,9 @@ class NavLauncherWindow(QMainWindow):
                 self._queue_start(key)
                 return
             self._arbiter_free_stamp = 0.0
+            self.auto_pause = self.cfg["localization_auto_pause"]
+            mode = "自动暂停" if self.auto_pause else "仅提醒，车辆可能继续行驶"
+            self.center.config_info.setText(f"本次启动的定位保护模式为「{mode}」。")
         if key in ROOM_SERVICES and not self._update_active_symlink():
             return
         active_dir = self.current_map_dir()
@@ -1384,16 +1420,11 @@ class NavLauncherWindow(QMainWindow):
                 return
             rviz = "true" if self.cfg["rviz"] else "false"
             cmd = f"{ROS_SETUP} && exec ros2 launch ranger_nav2 nav2_bringup.launch.py map:={shlex.quote(active_yaml)} cloud_topic:=/livox/lidar use_rviz:={rviz}"
+            cmd += f" localization_auto_pause:={str(self.auto_pause).lower()}"
             if custom:
                 cmd += f" params_file:={shlex.quote(custom)}"
-        elif key == "path_record":
-            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_recorder.py --output {shlex.quote(os.path.join(active_dir, 'recorded_path.json'))}"
-        elif key == "path_play":
-            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {shlex.quote(os.path.join(active_dir, 'recorded_path.json'))}"
-        elif key == "path_play_rev":
-            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 path_player.py --input {shlex.quote(os.path.join(active_dir, 'recorded_path.json'))} --reverse"
         elif key == "pose_saver":
-            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 pose_saver.py --output {shlex.quote(os.path.join(active_dir, 'last_pose.json'))}"
+            cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 pose_saver.py --require-match --output {shlex.quote(os.path.join(active_dir, 'last_pose.json'))}"
         elif key == "tcp_bridge":
             cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 mobile_base_nav2_bridge.py --ros-args -p maps_dir:={shlex.quote(active_dir)}"
         elif key == "bag_record":
@@ -1412,9 +1443,6 @@ class NavLauncherWindow(QMainWindow):
             "livox_msg": "livox_ros_driver2_node",
             "livox_nav": "livox_ros_driver2_node",
             "tcp_bridge": "mobile_base_nav2_bridge.py",
-            "path_record": "path_recorder.py",
-            "path_play": "path_player.py",
-            "path_play_rev": "path_player.py",
             "pose_saver": "pose_saver.py",
         }
         pat = stale_patterns.get(key)
@@ -1435,6 +1463,8 @@ class NavLauncherWindow(QMainWindow):
         self._set_btn_running(key, True)
         self.append_log(label, "正在启动")
         if key == "nav2":
+            self.live_map.auto_pause = self.auto_pause
+            self.live_map.distance_limit = .01 if self.cfg.get("fine_position") is True else .03
             self.live_map.load_room(active_yaml)
             proc.started.connect(self.live_map.start_client)
         proc.start("setsid", ["bash", "-lc", cmd])
@@ -1599,27 +1629,21 @@ class NavLauncherWindow(QMainWindow):
         if self.patrol.active or self.center.pending_return or self.center.docking or self.center.charging:
             self.append_log("点位", "请先结束巡航或回充")
             return
-        if self._running("nav2"):
-            page = self.live_map
-            self.tabs.setCurrentWidget(page)
-            if page.canvas.busy:
-                self.append_log("点位", "请先结束当前导航任务。")
-                return
-            if page.blocked():
-                self.append_log("点位", page.blocked())
-                return
-            page.canvas.goal = (wp["x"], wp["y"], wp["yaw"])
-            page.canvas.update()
-            page.start_goal()
+        if not self._running("nav2"):
+            self.append_log("点位", "请先在控制台启动 Nav2，确认地图与定位后再下发目标。")
             return
-        if "nav2" in self._pending_start or not self._arbiter_ready():
-            self.append_log("点位", "请先确认 Nav2 和安全仲裁已就绪，再下发目标。")
+        page = self.live_map
+        self.tabs.setCurrentWidget(page)
+        if page.canvas.busy:
+            self.append_log("点位", "请先结束当前导航任务。")
             return
-        active_dir = self.current_map_dir()
-        wp_id = int(wp["id"])
-        name = wp.get("label") or f"点位 {wp_id}"
-        cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 ros2_nav_cli.py goto --id {wp_id} --cid {wp_id} --maps-dir {shlex.quote(active_dir)}"
-        self._run_oneshot(f"前往 {name}", "bash", ["-lc", cmd], room=True)
+        reason = page.blocked()
+        if reason:
+            self.append_log("点位", reason)
+            return
+        page.canvas.goal = (wp["x"], wp["y"], wp["yaw"])
+        page.canvas.update()
+        page.start_goal()
 
     def _localize_wp(self, wp: dict):
         name = wp.get("label") or f"点位 {wp['id']}"

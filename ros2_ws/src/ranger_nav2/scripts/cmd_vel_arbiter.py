@@ -61,6 +61,15 @@ class CmdVelArbiter(Node):
             self.create_timer(.3, self.read_zones)
         self.estop_latched = False
         self.last_source = "idle"
+        self.require_localization = self.declare_parameter(
+            "require_localization", self.output_topic == "/cmd_vel/arbitrated").value
+        self.guard_until = 0.
+        self.guard_epoch = None
+        self.guard_stamp = 0.
+        self.expired_epoch = None
+        if self.require_localization:
+            self.guard_sub = self.create_subscription(String, "/ranger/localization_guard", self._on_guard, 1)
+            self.guard_fault = self.create_publisher(String, "/cmd_vel_arbiter/guard_timeout", 1)
 
         # (name, topic, priority, max_vx, max_vy, max_wz)
         self.sources = [
@@ -134,8 +143,53 @@ class CmdVelArbiter(Node):
             pass
         return zone_limit(self.zones, pose)
 
+    def _on_guard(self, msg):
+        now = time.monotonic()
+        self._navigation_allowed(now)
+        try:
+            state = json.loads(msg.data)
+            stamp, epoch = state["stamp"], state["epoch"]
+            if (type(epoch) is not int or type(stamp) not in (float, int)
+                    or not 0 <= now - stamp < .65):
+                raise ValueError
+            if (stamp <= self.guard_stamp or
+                    (self.guard_epoch is not None and epoch < self.guard_epoch)):
+                return
+            self.guard_stamp = stamp
+            if self.guard_epoch != epoch:
+                self.latest.pop("nav", None)
+                self.latest.pop("nav_alt", None)
+            self.guard_epoch = epoch
+            self.guard_until = 0.
+            if state.get("state") == "lost" or self.count_publishers(self.guard_sub.topic_name) > 1:
+                self.expired_epoch = epoch
+            if self.expired_epoch == epoch and state.get("ready"):
+                self.guard_fault.publish(String(data=str(epoch)))
+            if (state["ready"] is True and state["state"] in ("valid", "warning")
+                    and epoch != self.expired_epoch):
+                self.guard_until = stamp + .65
+        except (KeyError, ValueError, TypeError):
+            self.guard_until = 0.
+        if not self.guard_until:
+            self.latest.pop("nav", None)
+            self.latest.pop("nav_alt", None)
+
+    def _navigation_allowed(self, now):
+        if not self.require_localization:
+            return True
+        if self.guard_until and now >= self.guard_until:
+            self.guard_until = 0.
+            self.expired_epoch = self.guard_epoch
+            self.latest.pop("nav", None)
+            self.latest.pop("nav_alt", None)
+            self.get_logger().warn("定位监测中断，已禁止自主速度，需重新定位")
+        return now < self.guard_until
+
     def _on_cmd(self, name: str, msg: Twist):
-        self.latest[name] = (time.monotonic(), msg)
+        now = time.monotonic()
+        if name in ("nav", "nav_alt") and not self._navigation_allowed(now):
+            return
+        self.latest[name] = (now, msg)
 
     def _on_set_estop(self, request: SetBool.Request, response: SetBool.Response):
         if self.estop_latched and not request.data:
@@ -154,6 +208,7 @@ class CmdVelArbiter(Node):
 
     def _tick(self):
         now = time.monotonic()
+        self._navigation_allowed(now)
         out = Twist()
         active = "idle"
 

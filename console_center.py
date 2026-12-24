@@ -29,8 +29,10 @@ def load(path, default):
 
 def preferences(directory):
     defaults = dict(ip="192.168.1.162", can="can0", network="有线连接 2",
-                    threshold=20, rviz=True, port=8443)
-    return {**defaults, **load(directory/"settings.json", {})}
+                    threshold=20, rviz=True, port=8443, fine_position=False, localization_auto_pause=True)
+    cfg = {**defaults, **load(directory/"settings.json", {})}
+    cfg["localization_auto_pause"] = cfg["localization_auto_pause"] is not False
+    return cfg
 
 
 class Center(QTabWidget):
@@ -74,15 +76,22 @@ class Center(QTabWidget):
         self.network = QLineEdit(cfg["network"])
         self.rviz = QCheckBox("启动 Nav2 时打开 RViz2")
         self.rviz.setChecked(cfg["rviz"])
+        self.fine = QCheckBox("1 厘米精调（实验）")
+        self.fine.setChecked(cfg.get("fine_position") is True)
+        self.fine.setToolTip("默认容差 3 厘米。精调会增加计算负担，定位读数不代表实车绝对精度。重启 Nav2 后生效。")
+        self.auto_pause = QCheckBox("定位异常时自动暂停（取消勾选后仅提醒）")
+        self.auto_pause.setChecked(cfg["localization_auto_pause"])
+        self.auto_pause.setToolTip("关闭后，匹配偏低或定位监测通信中断只提醒，车辆可能继续行驶。请核实现场位置。")
         self.threshold = spin(5, 60, cfg["threshold"], " %")
         self.port = spin(1024, 65535, cfg["port"], "")
         for title, widget in (("雷达 IP", self.ip), ("雷达网络连接名", self.network),
                               ("底盘 CAN 接口", self.can), ("低电量阈值", self.threshold),
-                              ("手机端口", self.port), ("可视化", self.rviz)):
+                              ("手机端口", self.port), ("可视化", self.rviz), ("到点容差", self.fine),
+                              ("定位保护", self.auto_pause)):
             widget.setMinimumHeight(30)
             form.addRow(title, widget)
         v.addLayout(form)
-        self.config_info = QLabel("保存后在下一次启动相应服务时生效，不覆盖原厂配置文件。")
+        self.config_info = QLabel("定位保护更改后，请在车停稳时点「全部停止」，再启动导航。")
         self.config_info.setWordWrap(True)
         v.addLayout(row(button("保存配置", self.store, "primary"), self.config_info, None))
         v.addStretch()
@@ -138,11 +147,16 @@ class Center(QTabWidget):
             if not re.fullmatch("[a-zA-Z][a-zA-Z0-9_]{0,14}", interface):
                 raise ValueError("请填写有效的 CAN 接口名")
             cfg = dict(ip=ip, can=interface, network=self.network.text().strip(),
-                       threshold=self.threshold.value(), port=self.port.value(), rviz=self.rviz.isChecked())
+                       threshold=self.threshold.value(), port=self.port.value(), rviz=self.rviz.isChecked(),
+                       fine_position=self.fine.isChecked(), localization_auto_pause=self.auto_pause.isChecked())
             save(self.files/"settings.json", cfg)
             self.host.cfg = cfg
             self.host._init_service_specs()
-            self.config_info.setText("配置已保存，请重启相关服务。")
+            if self.host.auto_pause != cfg["localization_auto_pause"]:
+                current = "自动暂停" if self.host.auto_pause else "仅提醒"
+                self.config_info.setText(f"已保存。当前仍为「{current}」，停稳后点「全部停止」，再启动导航生效。")
+            else:
+                self.config_info.setText("配置已保存，下一次启动相关服务时生效。")
         except (ValueError, OSError) as exc:
             self.config_info.setText(str(exc))
 
@@ -158,11 +172,12 @@ class Center(QTabWidget):
 
     def goal_started(self):
         if not self.patrol.active:
+            self.goal_title = "轨迹回放" if self.live.route_active else "单点导航"
             self.goal_start = time.monotonic()
 
     def goal_result(self, state, message):
         if self.goal_start is not None:
-            self.record("单点导航", message, time.monotonic()-self.goal_start, state == "success")
+            self.record(self.goal_title, message, time.monotonic()-self.goal_start, state == "success")
             self.goal_start = None
         if self.pending_return and state not in ("success", "canceled"):
             self.pending_return = False
@@ -182,6 +197,8 @@ class Center(QTabWidget):
         lines = [f"{h.current_map_name()}   {datetime.now():%Y-%m-%d %H:%M:%S}",
                  f"{h.lbl_lidar.text()}    {h.lbl_can.text()}    {h.lbl_battery.text()}    {h.lbl_estop.text()}",
                  f"地图与定位    {m.blocked() or '已就绪'}",
+                 "定位保护    " + ("自动暂停" if h.auto_pause else "仅提醒"),
+                 f"雷达匹配    {m.localization_text()}    有效点 {m.guard.get('points', 0)}    扇区 {m.guard.get('sectors', 0)}/12",
                  "导航服务    " + ("可用" if m.ready else "未就绪，请检查 Nav2 日志"),
                  "TF  map → base_link    " + ("已更新" if m.canvas.pose else "无近期位姿，请检查定位和里程计")]
         for k, name, tip in (("scan","激光 /scan","检查点云转换、雷达模式和 TF"),
@@ -312,8 +329,8 @@ class Center(QTabWidget):
         if self.patrol.recharge:
             self.patrol.stop()
         if self.docking:
-            self.live.write(cmd="dock", action="cancel")
-            self.dock_status.setText("已请求取消对接，请核实")
+            sent = self.live.write(cmd="dock", action="cancel")
+            self.dock_status.setText("已请求取消对接，请核实" if sent else "取消对接请求未发送，请核实桩状态")
 
     def disconnected(self):
         self.pending_return = False

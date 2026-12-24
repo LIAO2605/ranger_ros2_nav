@@ -135,6 +135,142 @@ class Operations(unittest.TestCase):
         self.assertTrue(self.c.history[-1]["success"])
         self.assertEqual(self.m.write.call_count, 4)
 
+    def test_localization_mode_persists_and_applies_at_start(self):
+        w, c = self.w, self.c
+        self.assertTrue(c.auto_pause.isChecked())
+        self.assertIn("require_localization:=true", w.service_cmds["arbiter"])
+        c.auto_pause.setChecked(False)
+        with patch.object(w, "_running", side_effect=lambda key: key in ("arbiter", "nav2")):
+            c.store()
+        self.assertTrue(w.auto_pause)
+        self.assertTrue(self.m.auto_pause)
+        self.assertIn("全部停止", c.config_info.text())
+        self.assertFalse(ui.preferences(w.console_dir)["localization_auto_pause"])
+        self.assertIn("require_localization:=false", w.service_cmds["arbiter"])
+        w._arbiter_free_stamp = time.monotonic()
+        with patch.object(w, "_start_estop_client"), patch.object(w, "_launch_service") as launch:
+            w.start_service("arbiter")
+            self.assertIn("require_localization:=false", launch.call_args.args[1])
+        self.assertFalse(w.auto_pause)
+        w.estop_active = False
+        w._arbiter_routed = True
+        w._estop_stamp = time.monotonic()
+        with patch.object(ui.QProcess, "start") as start:
+            w.start_service("nav2")
+        self.assertIn("localization_auto_pause:=false", start.call_args.args[1][-1])
+        self.assertFalse(self.m.auto_pause)
+        w._on_service_finished("nav2", w.processes["nav2"], 0)
+        w.estop_active = None
+        c.auto_pause.setChecked(True)
+        c.store()
+        self.assertTrue(w.auto_pause)
+        self.assertTrue(ui.preferences(w.console_dir)["localization_auto_pause"])
+        self.assertIn("require_localization:=true", w.service_cmds["arbiter"])
+
+    def test_advisory_keeps_patrol_running_with_alert(self):
+        self.m.auto_pause = False
+        self.assertTrue(self.p.begin())
+        self.m.proc = Mock()
+        self.m.write.reset_mock()
+        try:
+            for guard in (dict(state="lost", ready=False, score=.95,
+                               message="定位监测通信中断", stamp=time.monotonic()), {}):
+                self.m.handle(dict(kind="guard", guard=guard))
+                self.p.tick()
+                self.assertIn("仅提醒", self.w.localization_banner.text())
+                self.assertNotIn("暂停", self.w.localization_banner.text())
+                self.assertEqual(self.p.mode, "moving")
+                self.m.write.assert_not_called()
+        finally:
+            self.m.proc = None
+
+    def test_localization_pause_keeps_station_until_manual_resume(self):
+        self.assertTrue(self.p.begin())
+        self.w._localization_state = "valid"
+        self.m.proc = Mock()
+        self.m.blocked.return_value = "严重错位"
+        self.m.handle(dict(kind="guard", guard=dict(state="lost", ready=False, score=.14,
+                           message="雷达与地图严重错位", stamp=time.monotonic())))
+        self.assertIn("重新定位", self.w.localization_banner.text())
+        self.assertEqual(self.p.mode, "pausing")
+        self.done("canceled")
+        self.assertEqual(self.p.mode, "paused")
+        self.p.pause()
+        self.assertEqual(self.p.mode, "paused")
+        self.m.blocked.return_value = ""
+        self.p.tick()
+        self.assertEqual(self.p.mode, "paused")
+        self.p.pause()
+        self.assertEqual(self.p.mode, "moving")
+        self.assertEqual(self.p.index, 0)
+        self.m.proc = None
+
+    def test_lost_during_arrival_verification_retries_same_station(self):
+        self.assertTrue(self.p.begin())
+        goal = self.m.canvas.goal
+        self.m.handle(dict(kind="align_check"))
+        self.m.blocked.return_value = "定位异常"
+        self.done("localization_lost")
+        self.assertEqual(self.p.mode, "paused")
+        self.assertNotIn("resume", self.c.state()["allowed"])
+        self.p.pause()
+        self.assertEqual(self.p.mode, "paused")
+        self.m.blocked.return_value = ""
+        self.p.tick()
+        self.assertEqual(self.m.write.call_count, 1)
+        self.p.pause()
+        self.assertEqual(self.m.canvas.goal, goal)
+        self.assertEqual(self.p.mode, "moving")
+        self.m.handle(dict(kind="align_check"))
+        self.done("failed")
+        self.assertFalse(self.p.active)
+
+    def test_lost_requests_dock_cancel_and_waits_for_confirmation(self):
+        self.c.enable_driver.setChecked(True)
+        self.c.arrived(True, "")
+        self.m.write.assert_called_once_with(cmd="dock", action="start")
+        self.w._localization_changed("lost", "定位异常")
+        self.m.write.assert_called_with(cmd="dock", action="cancel")
+        self.assertTrue(self.c.docking)
+        self.c.dock_event(dict(kind="dock_reply", action="cancel", success=True))
+        self.assertFalse(self.c.docking)
+
+    def test_waypoints_require_managed_nav2_and_accepted_localization(self):
+        wp = self.w.quick_wp_combo.itemData(0)
+        with patch.object(self.w, "_arbiter_ready", return_value=True), \
+             patch.object(self.w, "_run_oneshot") as external:
+            self.w._goto_wp(wp)
+            external.assert_not_called()
+        with patch.object(self.w, "_running", return_value=True):
+            self.m.blocked.return_value = "定位异常"
+            self.w._goto_wp(wp)
+            self.m.write.assert_not_called()
+            self.m.blocked.return_value = ""
+            self.w._goto_wp(wp)
+        self.m.write.assert_called_once_with(cmd="go", revision=self.m.revision,
+                                             goal=(wp["x"], wp["y"], wp["yaw"]))
+
+    def test_precision_profiles_with_and_without_zones(self):
+        path = Path(ui.WS_ROOT)/"ros2_ws/src/ranger_nav2/config/nav2_params.yaml"
+        for zones in (False, True):
+            if zones:
+                self.w.rules.add(dict(kind="block", a=[10, 10], b=[20, 20], limit=.1))
+                self.w.rules.store()
+            for fine in (True, False):
+                self.c.fine.setChecked(fine)
+                self.c.store()
+                _, params = self.w.rules.prepare(self.room/"map.yaml", path)
+                cfg = yaml.safe_load(Path(params or path).read_text())
+                ctl = cfg["controller_server"]["ros__parameters"]
+                local = cfg["local_costmap"]["local_costmap"]["ros__parameters"]
+                tolerance = .01 if fine else .03
+                for name in ("FollowPath", "general_goal_checker"):
+                    self.assertEqual(ctl[name]["xy_goal_tolerance"], tolerance)
+                self.assertEqual(ctl["FollowPath"]["vx_samples"], 61 if fine else 31)
+                self.assertEqual(local["resolution"], tolerance)
+                self.assertEqual(cfg["ranger_localization_guard"]["ros__parameters"]["distance_limit"], tolerance)
+                self.assertEqual("static_layer" in local["plugins"], zones)
+
     def test_pause_wait_cancel_and_fail(self):
         p = self.p
         p.steps[0][4] = 10
@@ -235,6 +371,14 @@ class Operations(unittest.TestCase):
                 yaml_path = Path(next(a[5:] for a in args if a.startswith("map:=")))
                 self.assertTrue(str(yaml_path).isascii())
                 self.assertTrue(yaml_path.is_file())
+                used = next((Path(a.split(":=", 1)[1]) for a in args if a.startswith("params_file:=")), params)
+                cfg = yaml.safe_load(used.read_text())
+                controller = cfg["controller_server"]["ros__parameters"]
+                checker = controller["general_goal_checker"]
+                self.assertEqual(checker["plugin"], "nav2_controller::StoppedGoalChecker")
+                self.assertLess(checker["yaw_goal_tolerance"], 0.05236)
+                self.assertEqual(controller["progress_checker"]["plugin"], "nav2_controller::PoseProgressChecker")
+                self.assertFalse(cfg["planner_server"]["ros__parameters"]["GridBased"]["use_final_approach_orientation"])
                 if zones:
                     self.assertTrue(any(a.startswith("params_file:=") for a in args))
                     self.assertFalse(Grid.preview(yaml_path).free(2, 3))

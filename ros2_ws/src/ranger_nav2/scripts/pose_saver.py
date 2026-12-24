@@ -12,6 +12,7 @@ import time
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import PoseWithCovarianceStamped
+from std_msgs.msg import String
 
 
 def quat_to_yaw(x: float, y: float, z: float, w: float) -> float:
@@ -19,17 +20,30 @@ def quat_to_yaw(x: float, y: float, z: float, w: float) -> float:
 
 
 class PoseSaver(Node):
-    def __init__(self, out_file: str, interval_sec: float = 3.0):
+    def __init__(self, out_file: str, interval_sec: float = 3.0, require_match=False):
         super().__init__("pose_saver")
         self.out_file = out_file
         self.interval_sec = interval_sec
         self.last_save = 0.0
+        self.valid_until = 0.0 if require_match else math.inf
+        if require_match:
+            self.create_subscription(String, "/ranger/localization_guard", self._on_guard, 1)
         self.create_subscription(PoseWithCovarianceStamped, "/amcl_pose", self._on_pose, 10)
         self.get_logger().info(f"pose_saver 已启动，将定时保存 /amcl_pose 到 {self.out_file}")
 
+    def _on_guard(self, msg):
+        self.valid_until = 0.0
+        try:
+            report = json.loads(msg.data)
+            if (report["ready"] is True and report["state"] == "valid"
+                    and 0 <= time.monotonic() - report["stamp"] < .65):
+                self.valid_until = report["stamp"] + .65
+        except (KeyError, TypeError, ValueError):
+            return
+
     def _on_pose(self, msg: PoseWithCovarianceStamped):
         now = time.monotonic()
-        if (now - self.last_save) < self.interval_sec:
+        if now >= self.valid_until or (now - self.last_save) < self.interval_sec:
             return
         self.last_save = now
         p = msg.pose.pose.position
@@ -54,10 +68,11 @@ def main():
     parser = argparse.ArgumentParser(description="定时保存 /amcl_pose 到 last_pose.json")
     parser.add_argument("--output", default=os.path.expanduser("~/maps/current/last_pose.json"))
     parser.add_argument("--interval", type=float, default=3.0)
+    parser.add_argument("--require-match", action="store_true", help="仅在雷达与地图匹配时记录")
     args, _ = parser.parse_known_args()
 
     rclpy.init()
-    node = PoseSaver(args.output, args.interval)
+    node = PoseSaver(args.output, args.interval, args.require_match)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

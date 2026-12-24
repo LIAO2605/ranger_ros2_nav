@@ -40,6 +40,8 @@ class MapTests(unittest.TestCase):
                          origin=[-2, 1, 0],
                          cells=base64.b64encode(zlib.compress(self.grid.cells.tobytes())))
         self.state = dict(kind="state", ready=True, pose=[-1, 1.1, 0], plan=[], feedback=None,
+                          guard=dict(ready=True, state="valid", score=.95, distance_limit=.03,
+                                     message="定位匹配", stamp=time.monotonic()),
                           stamp=time.monotonic())
 
     def test_free_space_and_origin(self):
@@ -65,9 +67,11 @@ class MapTests(unittest.TestCase):
         QTest.mousePress(c, Qt.LeftButton, pos=pt)
         QTest.mouseRelease(c, Qt.LeftButton, pos=pt + QPointF(0, -30).toPoint())
         self.assertAlmostEqual(c.goal[2], math.pi/2)
+        self.assertEqual(p.heading.value(), 90.)
         self.assertTrue(p.go.isEnabled())
         p.write.assert_not_called()
         p.go.click()
+        self.assertFalse(p.heading.isEnabled())
         p.go.click()
         p.write.assert_called_once_with(cmd="go", goal=c.goal, revision=1)
         p.cancel.click()
@@ -80,6 +84,32 @@ class MapTests(unittest.TestCase):
         QTest.qWait(60)
         self.assertIsNone(c.pose)
         self.assertFalse(p.go.isEnabled())
+
+    def test_heading_editor_changes_only_orientation(self):
+        p = self.page
+        p.proc = Mock()
+        p.write = Mock(return_value=True)
+        p.handle(self.live)
+        p.handle(dict(self.state, pose=[-1, 1.1, math.radians(-37.5)]))
+        c = p.canvas
+        QTest.mouseClick(c, Qt.LeftButton, pos=c.screen(-1.75, 1.25).toPoint())
+        xy = c.goal[:2]
+        self.assertEqual(p.heading.value(), -37.5)
+        p.heading.setFocus()
+        p.heading.selectAll()
+        QTest.keyClicks(p.heading, "179.5")
+        p.update_controls()
+        p.go.click()
+        self.assertEqual(c.goal[:2], xy)
+        self.assertAlmostEqual(c.goal[2], math.radians(179.5))
+        p.write.assert_called_once_with(cmd="go", goal=c.goal, revision=1)
+        p.handle(dict(kind="align_check"))
+        self.assertTrue(c.busy)
+        self.assertTrue(p.cancel.isEnabled())
+        self.assertFalse(p.heading.isEnabled())
+        p.handle(dict(kind="done", result="failed", message="朝向未达标"))
+        self.assertIn("未达标", p.task.text())
+        self.assertFalse(c.busy)
 
     def test_offline_obstacle_mismatch_and_lock(self):
         p = self.page

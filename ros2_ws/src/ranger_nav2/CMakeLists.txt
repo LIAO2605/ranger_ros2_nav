@@ -7,7 +7,12 @@ install(DIRECTORY config launch
   DESTINATION share/${PROJECT_NAME}
 )
 
+install(FILES scripts/scan_match.py scripts/localization_state.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 install(PROGRAMS
+  scripts/localization_guard.py
   scripts/mobile_base_nav2_bridge.py
   scripts/scan_qos_relay.py
   scripts/record_waypoint.py

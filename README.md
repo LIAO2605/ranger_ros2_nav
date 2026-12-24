@@ -32,7 +32,7 @@ bash install_on_new_pc.sh
   - 多源速度安全仲裁节点 `cmd_vel_arbiter.py`（优先级 `safety > teleop > nav`，0.25s 超时自动归零，支持软件急停 `/cmd_vel_arbiter/set_estop`）。
 - **点位、拓扑路网与自定义轨迹**：
   - 一键记录当前位姿 `record_waypoint.py` + 防穿墙拓扑图生成 `build_topology.py`。
-  - 遥控自动录轨迹 `path_recorder.py` + 一键正向/反向回放 `path_player.py`（全程保留实时避障）。
+  - 桌面控制台可按房间录制多条轨迹，实时地图与 RViz 同步预览，支持命名、选择、重命名、删除和正反向回放。兼容旧的 `recorded_path.json`。详见[轨迹操作说明](CONSOLE_GUIDE.md#轨迹录制与回放)。
 - **上层系统对接接口**：
   - 提供单机直连 CLI `ros2_nav_cli.py`（无网络开销）及跨机 TCP JSON 桥接 `mobile_base_nav2_bridge.py`（支持 0.5s 心跳与拓扑最短路径规划）。
 - **PyQt5 一键控制台与多房间地图管理**：
@@ -96,7 +96,7 @@ ranger_ros2_nav/
 ```bash
 sudo apt install python3-yaml python3-pyqt5 python3-numpy openssl iproute2 iputils-ping
 source /opt/ros/humble/setup.bash
-(cd ros2_ws && colcon build --packages-select ranger_bringup ranger_nav2)
+(cd ros2_ws && colcon build --packages-select ranger_base ranger_bringup ranger_nav2)
 /usr/bin/python3 -m unittest discover -s tests -v
 /usr/bin/python3 tests/ros_estop_check.py
 ```
@@ -108,15 +108,21 @@ source /opt/ros/humble/setup.bash
 在「导航作业」中启动 Nav2 后打开「实时地图」。控制台保留 RViz2，可用它的 2D Pose Estimate 或控制台已有的定位功能设置初始位姿。启动前只显示当前房间的本地预览。
 
 - **查看位置**　蓝色箭头表示机器人，橙色箭头表示目标。蓝色实线是 Nav2 的全局规划路径，绿色虚线是控制台根据近期位姿绘制的轨迹。初次显示会放大有障碍物的区域，点击「全图」可查看完整范围。
-- **选择目标**　左键点击空闲栅格，默认沿用当前朝向。按住左键拖动可指定朝向。右键拖动平移，滚轮缩放。开启跟随后地图以机器人为中心。
-- **下发与取消**　在地图上选点后按「开始导航」。使用原有「前往该点位」按钮时，该按钮直接下发所选点位。由控制台启动 Nav2 时，两种方式共用任务面板，可查看剩余距离、预计剩余时间和已用时间。「取消导航」只取消此面板发出的目标，收到 Nav2 最终结果后才确认取消。RViz、轨迹回放和 TCP 客户端单独发送的任务不由面板管理。
-- **数据来源**　实时栅格来自 `/map`，路径来自 `/plan`，位姿来自 `map → base_link`，任务数据来自 `NavigateToPose`。本地地图与实时栅格的尺寸、原点、分辨率或障碍位置不匹配时禁止下发。连接中断、位姿过期、仲裁状态未知或锁定时也禁止从地图下发新目标。这些提示不会自动取消已运行的任务。
+- **选择目标**　左键点击空闲栅格，默认沿用选点时的朝向。按住左键拖动或在「车头朝向」输入角度可指定到达方向。右键拖动平移，滚轮缩放。开启跟随后地图以机器人为中心。
+- **定位偏移保护**　监测节点按扫描时刻比较 `/scan`、TF 和 `/map`，在 `/ranger/localization_guard` 发布匹配分。默认在严重错位或监测通信中断时拦截自主速度并请求取消活动目标。在「系统中心」→「配置中心」取消勾选「定位异常时自动暂停」并保存，可改为仅提醒。停稳后点「全部停止」再启动相关服务，使仲裁与 Nav2 同步生效。详见[定位恢复步骤](CONSOLE_GUIDE.md#转弯后雷达与地图对不上)。
+- **到达精度**　位置容差默认 3 厘米，配置中心可选 1 厘米精调，保存并重启 Nav2 生效。Nav2 检查约 2° 的车头误差及低速条件。控制台在 2.5 秒内再用至少 3 次新位姿复核所选位置容差及 3° 的朝向误差，未通过时不进入下一站。以上是定位估计值，实车绝对精度需另行测量。
+- **下发与取消**　在地图上选点后按「开始导航」。快捷点位和轨迹回放共用任务面板，可查看剩余距离、预计剩余时间和已用时间。轨迹回放通过 `NavigateThroughPoses` 下发，支持查看剩余导航点数。「取消导航」只取消此面板发出的目标，收到 Nav2 最终结果后才确认取消。RViz 和外部客户端单独发送的任务不由面板管理。
+- **数据来源**　实时栅格来自 `/map`，路径来自 `/plan`，位姿来自 `map → base_link`，任务数据来自 `NavigateToPose`。本地地图与实时栅格的尺寸、原点、分辨率或障碍位置不匹配时禁止下发。连接中断、位姿过期、仲裁状态未知或锁定时也禁止从地图下发新目标。
 
 在项目根目录运行本机集成测试。测试使用模拟导航服务和隔离话题，不启动底盘。
 
 ```bash
 source /opt/ros/humble/setup.bash
 /usr/bin/python3 tests/ros_map_check.py
+/usr/bin/python3 tests/ros_localization_check.py
+for check in ros_localization_check ros_map_check ros_estop_check; do
+    /usr/bin/python3 "tests/$check.py" --advisory
+done
 ```
 
 ### 巡航、区域与系统中心
