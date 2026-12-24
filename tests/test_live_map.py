@@ -11,7 +11,7 @@ from unittest.mock import Mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import QPointF, Qt
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QMessageBox
 import numpy as np
 
 from live_map import Grid, LiveMapPage
@@ -43,6 +43,100 @@ class MapTests(unittest.TestCase):
                           guard=dict(ready=True, state="valid", score=.95, distance_limit=.03,
                                      message="定位匹配", stamp=time.monotonic()),
                           stamp=time.monotonic())
+
+    def enable_cloud(self):
+        p = self.page
+        xyz = np.random.default_rng(55).uniform([-2, 1, 0], [-.5, 2, 1], (800, 3))
+        (p.room/"scans.pcd").write_bytes(
+            b"FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nPOINTS 800\nDATA binary\n"
+            + xyz.astype("<f4").tobytes())
+        p.set_cloud_mode(True)
+        for _ in range(100):
+            QTest.qWait(10)
+            if p.canvas.cloud is not None:
+                return
+        self.fail(p.instructions.text())
+
+    def test_cloud_ground_projection_and_heading(self):
+        self.enable_cloud()
+        p = self.page
+        c = p.canvas
+        p.write = Mock()
+        c.set_grid(Grid(np.zeros((70, 80), np.int8), .05, [-2.4, .4, .42]))
+        layer = c.cloud
+        for angle, tilt in ((-.43, .75), (1.9, .40), (0., math.pi/2)):
+            layer.angle, layer.tilt = angle, tilt
+            c.zoom = 1.1
+            a, b = c.screen(-1.25, 1.55), c.screen(-1.25, 1.9)
+            np.testing.assert_allclose(c.pick(a), (-1.25, 1.55), atol=1e-8)
+            xy = np.array([[-1.25, 1.55, 0]], dtype=np.float32)
+            x, y, _ = layer.project(c, xy)
+            np.testing.assert_allclose([x[0], y[0]], [a.x(), a.y()], atol=.51)
+            QTest.mousePress(c, Qt.LeftButton, pos=a.toPoint())
+            QTest.mouseRelease(c, Qt.LeftButton, pos=b.toPoint())
+            self.assertLess(math.dist(c.goal[:2], (-1.25, 1.55)), .02)
+            self.assertAlmostEqual(c.goal[2], math.pi/2, delta=.06)
+            self.assertFalse(p.go.isEnabled())
+        goal = c.goal
+        QTest.mousePress(c, Qt.LeftButton, Qt.ShiftModifier, pos=a.toPoint())
+        QTest.mouseRelease(c, Qt.LeftButton, Qt.ShiftModifier, pos=b.toPoint())
+        self.assertIsNone(c.orbit)
+        p.top_btn.click()
+        p.view_btn.click()
+        self.assertIsNone(c.cloud)
+        p.view_btn.click()
+        self.assertIs(c.cloud, layer)
+        self.assertEqual(c.goal, goal)
+        p.write.assert_not_called()
+
+    def test_cloud_room_isolation_and_obstacles(self):
+        self.enable_cloud()
+        p = self.page
+        c = p.canvas
+        key, layer = p.cloud_key, c.cloud
+        p.proc = Mock()
+        p.handle(self.live)
+        p.handle(self.state)
+        for x, y in ((-1.75, 1.75), (-1.25, 1.75)):
+            QTest.mouseClick(c, Qt.LeftButton, pos=c.screen(x, y).toPoint())
+            self.assertIsNone(c.goal)
+        p.set_scan(layer.xyz[:10])
+        with tempfile.TemporaryDirectory() as room:
+            p.load_room(p.room/"map.yaml", room)
+            p.cloud_ready(key, layer, "")
+            self.assertIsNone(c.cloud)
+            self.assertIsNone(c.scan)
+            self.assertIn("scans.pcd", p.instructions.text())
+        p.set_cloud_mode(False)
+        self.assertFalse(p.view_btn.isVisible())
+
+    def test_reverse_is_confirmed_and_only_applies_to_one_goal(self):
+        p = self.page
+        p.proc, p.write = Mock(), Mock(return_value=True)
+        p.handle(self.live)
+        p.handle(self.state)
+        target = (-1.75, 1.25, 0.0)
+        p.canvas.goal = target
+        p.on_selection()
+        p.reverse.click()
+        p.write.assert_not_called()
+        p.reverse_dialog.button(QMessageBox.Cancel).click()
+        p.write.assert_not_called()
+        p.reverse.click()
+        p.guard["epoch"] = 2
+        p.reverse_dialog.button(QMessageBox.Yes).click()
+        p.write.assert_not_called()
+        p.reverse.click()
+        p.reverse_dialog.button(QMessageBox.Yes).click()
+        p.write.assert_called_once_with(cmd="go", revision=1, goal=target, reverse=True)
+        p.handle(dict(kind="accepted"))
+        self.assertIn("倒车", p.task.text())
+        self.assertFalse(p.reverse.isEnabled())
+        p.handle(dict(kind="done", message="已取消"))
+        p.canvas.goal = target
+        p.on_selection()
+        p.go.click()
+        p.write.assert_called_with(cmd="go", revision=1, goal=target)
 
     def test_free_space_and_origin(self):
         g = self.grid

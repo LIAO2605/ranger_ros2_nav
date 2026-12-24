@@ -33,7 +33,7 @@ bt_navigator:
     robot_base_frame: base_link
     odom_topic: /odom
     bt_loop_duration: 10
-    default_server_timeout: 20
+    default_server_timeout: 120  # Allow a 20 Hz controller to acknowledge cancellation.
 
 controller_server:
   ros__parameters:
@@ -54,7 +54,7 @@ controller_server:
       movement_time_allowance: 10.0
 
     general_goal_checker:
-      stateful: true
+      stateful: false  # Recheck position at rest after turning.
       plugin: "nav2_controller::StoppedGoalChecker"
       xy_goal_tolerance: 0.03
       yaw_goal_tolerance: 0.035  # ~2 degrees, with margin for the console's 3-degree check.
@@ -64,7 +64,7 @@ controller_server:
     FollowPath:
       plugin: "dwb_core::DWBLocalPlanner"
       debug_trajectory_details: false
-      min_vel_x: -0.15
+      min_vel_x: 0.0
       min_vel_y: 0.0
       max_vel_x: 0.30
       max_vel_y: 0.0
@@ -80,7 +80,7 @@ controller_server:
       decel_lim_theta: -1.0
       vx_samples: 31
       vy_samples: 1
-      vtheta_samples: 20
+      vtheta_samples: 25
       sim_time: 1.5
       linear_granularity: 0.05
       angular_granularity: 0.025
@@ -89,15 +89,17 @@ controller_server:
       trans_stopped_velocity: 0.05
       rot_stopped_velocity: 0.15
       short_circuit_trajectory_evaluation: true
-      critics: ["RotateToGoal", "Oscillation", "BaseObstacle", "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
+      critics: ["Oscillation", "BaseObstacle", "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
       BaseObstacle.scale: 0.5
-      PathAlign.scale: 32.0
-      GoalAlign.scale: 24.0
-      PathDist.scale: 32.0
-      GoalDist.scale: 24.0
-      RotateToGoal.scale: 16.0
-      RotateToGoal.slowing_factor: 5.0
-      RotateToGoal.lookahead_time: 0.8
+      PathAlign.scale: 6.0
+      # Direction is fixed per controller. Only the explicit reverse goal tree
+      # selects the separate low-speed controller built at launch.
+      GoalAlign.class: "ranger_nav2::ArrivalCritic"
+      GoalAlign.scale: 1.0
+      GoalAlign.approach_distance: 0.18
+      GoalAlign.min_turn_radius: 0.47644
+      PathDist.scale: 12.0
+      GoalDist.scale: 9.0
 
 local_costmap:
   local_costmap:
@@ -188,11 +190,9 @@ behavior_server:
     max_rotational_vel: 0.25
     min_rotational_vel: 0.08
     rotational_acc_lim: 0.8
-    behavior_plugins: ["spin", "backup", "wait"]
+    behavior_plugins: ["spin", "wait"]
     spin:
       plugin: "nav2_behaviors/Spin"
-    backup:
-      plugin: "nav2_behaviors/BackUp"
     wait:
       plugin: "nav2_behaviors/Wait"
     global_frame: odom

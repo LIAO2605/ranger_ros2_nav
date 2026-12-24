@@ -235,6 +235,7 @@ class ConsoleHeader(QWidget):
         command(edit, "打开 2D 地图编辑器…", buttons["修图"])
         view = self.bar.addMenu("视图")
         page(view, "实时地图")
+        page(view, "三维定位")
         page(view, "系统中心")
         view.addSeparator()
         view.addAction("最大化 / 还原", self.toggle_maximized)

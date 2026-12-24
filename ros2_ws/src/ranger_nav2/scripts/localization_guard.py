@@ -33,6 +33,9 @@ class LocalizationGuard(Node):
     def __init__(self):
         super().__init__("ranger_localization_guard")
         self.auto_pause = self.declare_parameter("localization_auto_pause", True).value
+        self.session = self.declare_parameter("primary_session", "amcl").value
+        if self.session != "amcl":
+            self.auto_pause = True
         self.state = LocalizationState(latch=self.auto_pause)
         self.matcher = None
         self.pending = deque(maxlen=8)
@@ -40,6 +43,7 @@ class LocalizationGuard(Node):
         self.min_stamp = self.last_scan = 0
         self.awaiting_amcl = False
         self.released_at = None
+        self.rechecked_at = 0
         self.valid_points = self.sectors = 0
         self.tf = Buffer()
         self.listener = TransformListener(self.tf, self)
@@ -50,8 +54,13 @@ class LocalizationGuard(Node):
         self.create_subscription(OccupancyGrid, "/map", self.map_callback,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_subscription(LaserScan, "/scan", self.pending.append, qos_profile_sensor_data)
-        self.create_subscription(PoseWithCovarianceStamped, "/initialpose", self.initial_pose, 5)
-        self.create_subscription(PoseWithCovarianceStamped, "/amcl_pose", self.amcl_pose, 5)
+        self.primary = None
+        if self.session != "amcl":
+            from primary_tracking import PrimaryTracking
+            self.primary = PrimaryTracking(self, self.session)
+        else:
+            self.create_subscription(PoseWithCovarianceStamped, "/initialpose", self.initial_pose, 5)
+            self.create_subscription(PoseWithCovarianceStamped, "/amcl_pose", self.amcl_pose, 5)
         self.actions = {}
         self.cancel_clients = {}
         self.canceling = {}
@@ -67,8 +76,13 @@ class LocalizationGuard(Node):
         self.create_timer(.1, self.tick)
 
     def map_callback(self, msg):
+        changed = self.matcher is not None
         self.matcher = None
         self.pending.clear()
+        if self.primary:
+            self.primary.lose("导航地图发生变化")
+            if changed:
+                self.primary.auto_enabled = False
         if self.state.authorized:
             self.state.trip("导航地图发生变化")
         elif not self.state.locked:
@@ -117,7 +131,16 @@ class LocalizationGuard(Node):
         active = [s.goal_info for s in msg.status_list
                   if s.status in (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
                                   GoalStatus.STATUS_CANCELING) and any(s.goal_info.goal_id.uuid)]
+        previous = self.actions.get(name, set())
         self.actions[name] = {bytes(info.goal_id.uuid) for info in active}
+        # Nav2 may enter Wait on the current goal while TF catches up. Wait
+        # cannot move the robot. Reject any new motion, even if status is late.
+        if name != "wait" and self.primary and self.primary.active and any(
+                bytes(info.goal_id.uuid) not in previous and
+                (self.primary.rechecking or Time.from_msg(info.stamp).nanoseconds < self.rechecked_at)
+                for info in active):
+            self.primary.lose("复核期间收到新的运动指令")
+            return
         # A goal received while blocked must not start after the next good scan.
         if (self.released_at is None or self.canceling
                 or any(Time.from_msg(info.stamp).nanoseconds < self.released_at for info in active)):
@@ -145,7 +168,7 @@ class LocalizationGuard(Node):
             self.retry[key] = now + 1.
 
     def sample(self):
-        if self.matcher is None or self.awaiting_amcl:
+        if self.matcher is None or self.awaiting_amcl or (self.primary and not self.primary.active):
             return None
         # Do not pair a fresh scan with the latest (potentially older) pose
         # during a turn. Give TF a few frames to catch up with the scanner.
@@ -169,7 +192,18 @@ class LocalizationGuard(Node):
 
     def tick(self):
         now = time.monotonic()
-        self.state.observe(now, self.sample())
+        checking = self.primary and self.primary.rechecking
+        if self.primary:
+            self.primary.watchdog()
+        score = self.sample()
+        self.state.observe(now, score)
+        if self.primary:
+            self.primary.watchdog()
+            self.primary.verify(score)
+            if checking and self.primary.active and not self.primary.rechecking:
+                self.rechecked_at = self.get_clock().now().nanoseconds
+                self.get_logger().info("三维位置和雷达复核通过")
+        holding = bool(self.primary and self.primary.rechecking)
         if self.auto_pause and (not self.state.authorized or self.canceling):
             self.request_cancellation(now)
         state, message = self.state.status()
@@ -177,6 +211,10 @@ class LocalizationGuard(Node):
             self.released_at = None
         elif self.released_at is None:
             self.released_at = self.get_clock().now().nanoseconds
+        if self.primary and not self.primary.active and not self.state.locked:
+            message = "等待在「三维定位」确认车位"
+        if holding:
+            state, message = "rechecking", self.primary.reason + "，已暂停导航，复核通过后自动继续"
         if self.awaiting_amcl and not self.state.locked:
             message = "等待 AMCL 确认新的定位"
         if self.canceling and not self.state.locked:
@@ -186,9 +224,15 @@ class LocalizationGuard(Node):
             self.get_logger().info(message)
         self.pub.publish(String(data=json.dumps(dict(
             stamp=now, epoch=self.epoch, state=state, message=message, distance_limit=self.distance_limit,
-            auto_pause=self.auto_pause,
+            auto_pause=self.auto_pause, session=self.session, primary_active=bool(self.primary and self.primary.active),
+            primary_recheck=bool(self.primary and self.primary.recheck_enabled),
+            confirm_ready=bool(self.primary and self.primary.confirm_ready()),
+            auto_locate=bool(self.primary and self.primary.can_auto),
+            auto_ready=bool(self.primary and self.primary.auto_ready()),
+            auto_note=self.primary.auto_note if self.primary and self.primary.can_auto else "",
+            search_after=self.primary.search_after if self.primary and self.primary.can_auto else 0,
             score=self.state.score, points=int(self.valid_points), sectors=int(self.sectors),
-            ready=self.state.authorized and not self.canceling, canceling=len(self.canceling)),
+            ready=self.state.authorized and not self.canceling and not holding, canceling=len(self.canceling)),
             ensure_ascii=False, allow_nan=False)))
 
 

@@ -17,8 +17,8 @@ from std_srvs.srv import Trigger
 from std_msgs.msg import Bool, String
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from tf2_ros import TransformBroadcaster
-from geometry_msgs.msg import PoseStamped, TransformStamped
-from nav_msgs.msg import OccupancyGrid, Path as NavPath
+from geometry_msgs.msg import PoseStamped, TransformStamped, PoseWithCovarianceStamped
+from nav_msgs.msg import OccupancyGrid, Odometry, Path as NavPath
 from nav2_msgs.action import NavigateToPose, NavigateThroughPoses
 from PyQt5.QtCore import QProcess, Qt
 from PyQt5.QtTest import QTest
@@ -29,11 +29,18 @@ from live_map import LiveMapPage
 def main(folder):
     os.environ["ROS_LOG_DIR"] = str(folder)
     args = ["--ros-args"]
-    for key in ("map", "tf", "tf_static", "plan", "navigate_to_pose", "navigate_through_poses",
+    for key in ("initialpose", "amcl_pose", "map", "tf", "tf_static", "plan", "navigate_to_pose", "navigate_through_poses",
                 "recorded_path", "dock/start", "dock/cancel", "dock/charging", "scan", "odom", "livox/imu", "ranger/localization_guard"):
         args.extend(["-r", f"/{key}:=/test_map_{os.getpid()}/{key}"])
     rclpy.init(args=args)
-    node = Node("map_test_server")
+    node = Node("amcl")  # simulated AMCL endpoint, all pose topics remapped to this test
+    initial = []
+    node.create_subscription(PoseWithCovarianceStamped, "/initialpose", initial.append, 1)
+    amcl_pub = node.create_publisher(PoseWithCovarianceStamped, "/amcl_pose", 5)
+    odom_pub = node.create_publisher(Odometry, "/odom", 1)
+    odom = Odometry()
+    odom.header.frame_id, odom.child_frame_id = "odom", "base_link"
+    epoch = 1
     tf = TransformBroadcaster(node)
     plan = node.create_publisher(NavPath, "/plan", 1)
     maps = node.create_publisher(OccupancyGrid, "/map", QoSProfile(
@@ -106,8 +113,10 @@ def main(folder):
         while time.monotonic() < deadline:
             if not advisory:
                 guard.publish(String(data=json.dumps(dict(state="valid", message="定位匹配", ready=True, score=.9,
-                                                         distance_limit=limit, epoch=1, stamp=time.monotonic()))))
+                                                         distance_limit=limit, epoch=epoch, stamp=time.monotonic()))))
             tf_msg.header.stamp = node.get_clock().now().to_msg()
+            odom.header.stamp = tf_msg.header.stamp
+            odom_pub.publish(odom)
             if publish_tf:
                 tf.sendTransform(tf_msg)
             app.processEvents()
@@ -132,7 +141,35 @@ def main(folder):
     try:
         wait_until(lambda: not page.blocked())
         assert page.canvas.pose[:2] == [1., 2.]
+        corrected = []
+        page.correction_result.connect(lambda text, ok: corrected.append((ok, text)))
+        wait_until(lambda: not page.correction_block)
+        target = [1.30, 2., .1]
+        assert page.correct_pose(target, time.time_ns()-2_000_000_000)
+        wait_until(lambda: len(corrected) == 1)
+        assert not corrected[0][0] and not initial
+        odom.twist.twist.linear.x = .12
+        wait_until(lambda: bool(page.correction_block))
+        assert not page.correct_pose(target, time.time_ns())
+        odom.twist.twist.linear.x = 0.
+        wait_until(lambda: not page.correction_block)
+        assert page.correct_pose(target, time.time_ns())
+        assert not page.correct_pose(target, time.time_ns()) and page.blocked()
+        wait_until(lambda: initial)
+        msg = initial[0]
+        assert msg.header.frame_id == "map" and msg.pose.pose.position.x == 1.30
+        assert abs(msg.pose.pose.orientation.z-math.sin(.05)) < 1e-6
+        assert len(corrected) == 1 and not goals
+        epoch += 1
+        tf_msg.transform.translation.x = target[0]
+        tf_msg.transform.rotation = msg.pose.pose.orientation
+        msg.header.stamp = node.get_clock().now().to_msg()
+        amcl_pub.publish(msg)
+        wait_until(lambda: len(corrected) == 2)
+        assert corrected[-1][0] and len(initial) == 1 and not goals, corrected
+        print("PASS: one-shot pose, stationary gate, stale rejection, AMCL and TF confirmation")
         select_goal(1)
+        assert not page.correct_pose(target, time.time_ns())
         msg = NavPath()
         msg.header.frame_id = "map"
         msg.poses = [PoseStamped(), goals[0].request.pose]

@@ -1,0 +1,5 @@
+<library path="ranger_arrival">
+  <class type="ranger_nav2::ArrivalCritic" base_class_type="dwb_core::TrajectoryCritic">
+    <description>Ranger Mini final approach and heading alignment for DWB.</description>
+  </class>
+</library>

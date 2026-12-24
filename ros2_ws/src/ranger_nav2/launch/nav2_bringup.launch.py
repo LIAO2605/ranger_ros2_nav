@@ -7,7 +7,8 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
-from launch.conditions import IfCondition
+from launch.actions import OpaqueFunction, SetLaunchConfiguration
+from launch.conditions import IfCondition, LaunchConfigurationEquals, LaunchConfigurationNotEquals
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -32,6 +33,30 @@ def recorded_path_view(nav2_bringup_dir):
     return str(path)
 
 
+def driving_params(context, config):
+    """Keep recovery and every default goal forward-only, including RViz and routes."""
+    source = Path(LaunchConfiguration('params_file').perform(context))
+    cfg = yaml.safe_load(source.read_text(encoding='utf-8'))
+    nav = cfg['bt_navigator']['ros__parameters']
+    nav['default_nav_to_pose_bt_xml'] = str(config / 'forward.xml')
+    nav['default_nav_through_poses_bt_xml'] = str(config / 'through.xml')
+    ctl = cfg['controller_server']['ros__parameters']
+    forward = ctl['FollowPath']
+    forward.update(min_vel_x=0.0)
+    forward['GoalAlign.reverse'] = False
+    # Clone after applying map zones / fine positioning. Controller selection
+    # belongs to each FollowPath action, never a persistent global mode.
+    reverse = dict(forward, max_vel_x=0.0, min_vel_x=-0.12, max_speed_xy=0.12)
+    reverse['GoalAlign.reverse'] = True
+    reverse['critics'] = [c for c in forward['critics'] if c != 'PathAlign']
+    ctl.update(controller_plugins=['FollowPath', 'ReversePath'], ReversePath=reverse)
+    work = tempfile.TemporaryDirectory(prefix='ranger-controllers-')
+    atexit.register(work.cleanup)
+    params = Path(work.name) / 'nav2.yaml'
+    params.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding='utf-8')
+    return [SetLaunchConfiguration('driving_params_file', str(params))]
+
+
 def generate_launch_description():
     pkg_dir = get_package_share_directory('ranger_nav2')
     nav2_bringup_dir = get_package_share_directory('nav2_bringup')
@@ -47,6 +72,14 @@ def generate_launch_description():
                                          description='Launch Nav2 RViz2 GUI')
     pause_arg = DeclareLaunchArgument('localization_auto_pause', default_value='true',
                                       choices=['true', 'false'], description='Cancel goals on localization loss')
+
+    session_arg = DeclareLaunchArgument('primary_session', default_value='amcl',
+                                        description='AMCL or a unique 3D tracking session ID')
+    session = LaunchConfiguration('primary_session')
+    recheck_arg = DeclareLaunchArgument('primary_recheck', default_value='false',
+                                        choices=['true', 'false'], description='Hold 3D goals during brief rechecks')
+    auto_arg = DeclareLaunchArgument('primary_auto_locate', default_value='false',
+                                     choices=['true', 'false'], description='Allow verified stationary 3D localization')
 
     # 静态 TF: base_link -> livox_frame（实车上按实际雷达安装位置微调 x/y/z）
     static_tf_lidar = Node(
@@ -90,8 +123,10 @@ def generate_launch_description():
         package='ranger_nav2',
         executable='localization_guard.py',
         name='ranger_localization_guard',
-        parameters=[LaunchConfiguration('params_file'),
-                    {'localization_auto_pause': LaunchConfiguration('localization_auto_pause')}],
+        parameters=[LaunchConfiguration('driving_params_file'),
+                    {'localization_auto_pause': LaunchConfiguration('localization_auto_pause'),
+                     'primary_session': session, 'primary_recheck': LaunchConfiguration('primary_recheck'),
+                     'primary_auto_locate': LaunchConfiguration('primary_auto_locate')}],
         output='screen',
     )
 
@@ -99,12 +134,31 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(
             os.path.join(nav2_bringup_dir, 'launch', 'bringup_launch.py')
         ),
+        condition=LaunchConfigurationEquals('primary_session', 'amcl'),
         launch_arguments={
             'map': LaunchConfiguration('map'),
             'use_sim_time': 'false',
-            'params_file': LaunchConfiguration('params_file'),
+            'params_file': LaunchConfiguration('driving_params_file'),
         }.items(),
     )
+
+    # Load map and navigation separately so AMCL never competes for map -> odom.
+    def primary_only():
+        return LaunchConfigurationNotEquals('primary_session', 'amcl')
+
+    map_server = Node(
+        condition=primary_only(), package='nav2_map_server', executable='map_server',
+        name='map_server', output='screen',
+        parameters=[LaunchConfiguration('driving_params_file'), {'yaml_filename': LaunchConfiguration('map')}])
+    manager = Node(
+        condition=primary_only(), package='nav2_lifecycle_manager', executable='lifecycle_manager',
+        name='lifecycle_manager_localization', output='screen',
+        parameters=[{'autostart': True, 'node_names': ['map_server']}])
+    navigation = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(os.path.join(nav2_bringup_dir, 'launch', 'navigation_launch.py')),
+        condition=primary_only(),
+        launch_arguments={'use_sim_time': 'false', 'use_composition': 'False', 'autostart': 'true',
+                          'params_file': LaunchConfiguration('driving_params_file')}.items())
 
     rviz = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -123,10 +177,17 @@ def generate_launch_description():
         cloud_topic_arg,
         use_rviz_arg,
         pause_arg,
+        session_arg,
+        recheck_arg,
+        auto_arg,
+        OpaqueFunction(function=driving_params, args=[Path(pkg_dir) / 'config']),
         static_tf_lidar,
         pc2scan,
         scan_relay,
         guard,
         nav2,
+        map_server,
+        manager,
+        navigation,
         rviz,
     ])

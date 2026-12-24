@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import signal
+import secrets
 import subprocess
 import sys
 import tarfile
@@ -44,6 +45,7 @@ from PyQt5.QtWidgets import (
 
 from pathlib import Path
 from live_map import LiveMapPage
+from shadow_panel import ShadowPanel
 from trajectory import TrajectoryPanel
 from patrol import Patrol
 from map_rules import RulesPage
@@ -235,7 +237,7 @@ QTabWidget::pane {
 QTabBar::tab {
     background: transparent;
     color: #667085;
-    padding: 10px 22px;
+    padding: 10px 13px;
     font-size: 14px;
 }
 QTabBar::tab:selected {
@@ -535,6 +537,7 @@ class NavLauncherWindow(QMainWindow):
 
         self.console_dir = Path(MAPS_DIR)/".console"
         self.cfg = preferences(self.console_dir)
+        self.primary_session = None
         self.auto_pause = self.cfg["localization_auto_pause"]
         self._init_service_specs()
         self._build_ui()
@@ -545,7 +548,7 @@ class NavLauncherWindow(QMainWindow):
     def _init_service_specs(self):
         # Keep the running arbiter, Nav2 guard and UI client on one policy.
         # Saving a preference never releases a running or paused task.
-        requested = self.cfg["localization_auto_pause"]
+        requested = bool(self.primary_session) or self.cfg["localization_auto_pause"]
         if (not self._pending_start and self.estop_active is None
                 and not any(self._running(k) for k in ("arbiter", "nav2", "ranger_base"))):
             self.auto_pause = requested
@@ -575,6 +578,8 @@ class NavLauncherWindow(QMainWindow):
             "tcp_bridge": "",
         }
 
+        if self.primary_session:
+            self.service_cmds["arbiter"] += f" -p primary_session:={self.primary_session}"
         self.service_cmds["livox_msg"] = self.service_cmds["livox_nav"].replace("xfer_format:=0", "xfer_format:=1")
 
     def _make_chip(self, text: str) -> QLabel:
@@ -630,7 +635,11 @@ class NavLauncherWindow(QMainWindow):
         self.lbl_room = QLabel("当前房间 / 地图：")
         self.lbl_room.setStyleSheet("font-weight: 600; color: #344054;")
         self.map_combo = QComboBox()
-        self.map_combo.setMinimumWidth(260)
+        self.map_combo.setMinimumWidth(180)
+        self.location_mode = QComboBox()
+        self.location_mode.addItems(["二维 AMCL", "三维 GICP"])
+        self.location_mode.setMinimumWidth(135)
+        self.location_mode.currentIndexChanged.connect(self._select_localization)
         self.map_combo.currentIndexChanged.connect(self._on_map_changed)
 
         btn_refresh = AnimatedButton("刷新状态")
@@ -645,8 +654,8 @@ class NavLauncherWindow(QMainWindow):
         self.btn_release.clicked.connect(self.confirm_release)
 
         room_bar.addWidget(self.lbl_room)
-        room_bar.addWidget(self.map_combo)
-        room_bar.addStretch(1)
+        room_bar.addWidget(self.map_combo, 1)
+        room_bar.addWidget(self.location_mode)
         room_bar.addWidget(btn_refresh)
         room_bar.addWidget(self.lbl_estop)
         room_bar.addWidget(self.btn_release)
@@ -665,6 +674,11 @@ class NavLauncherWindow(QMainWindow):
         self.live_map.log.connect(lambda message: self.append_log("实时地图", message))
         self.live_map.localization_changed.connect(self._localization_changed)
         self.tabs.addTab(self.live_map, "实时地图")
+        self.shadow = ShadowPanel(self)
+        self.shadow.live_scan.connect(self.live_map.set_scan)
+        self.live_map.correction_result.connect(self._show_confirmed_map)
+        self.shadow.log.connect(lambda message: self.append_log("三维定位", message))
+        self.tabs.addTab(self.shadow, "三维定位")
         self.patrol = Patrol(self)
         self.tabs.addTab(self.patrol, "多点巡航")
         self.live_map.cancel.clicked.disconnect()
@@ -728,10 +742,10 @@ class NavLauncherWindow(QMainWindow):
         btn_go.setProperty("primary", True)
         btn_go.clicked.connect(self.goto_quick_waypoint)
 
-        btn_loc = AnimatedButton("定位到此点")
+        btn_loc = self.localize_button = AnimatedButton("定位到此点")
         btn_loc.clicked.connect(self.localize_quick_waypoint)
 
-        btn_last = AnimatedButton("恢复上次位置")
+        btn_last = self.restore_button = AnimatedButton("恢复上次位置")
         btn_last.clicked.connect(self.restore_last_pose)
 
         g2.addWidget(lbl_wp, 0, 0)
@@ -755,21 +769,32 @@ class NavLauncherWindow(QMainWindow):
         label = self.localization_banner
         if state in ("off", "valid"):
             label.hide()
-            if state == "valid" and previous not in ("valid", "warning"):
+            if state == "valid" and previous == "rechecking":
+                self.append_log("定位", "三维自动复核通过，定位已恢复。")
+            elif state == "valid" and previous not in ("valid", "warning"):
                 self.append_log("定位", text + "，请核实车头后下发新目标。")
             return
-        if state == "lost":
-            text = f"导航暂停 · {text}。确认停稳后，用 RViz 的 2D Pose Estimate 重新定位，再发新目标。"
+        if self.primary_session and state in ("lost", "waiting"):
+            status = self.live_map.guard
+            if self.live_map.correcting:
+                text = "正在核对三维车位和地图，请保持静止。"
+            elif status.get("auto_locate") and not self.shadow.auto_skipped():
+                note = status.get("auto_note") or "请保持静止"
+                text = ("三维导航暂停 · " + text + "。" if state == "lost" else "自动三维定位 · ") + note
+            else:
+                text = ("三维导航暂停 · " if state == "lost" else "") + text + "。停稳后到「三维定位」确认车位。"
+        elif state == "lost":
+            text = f"导航暂停 · {text}。停稳后在「三维定位」校正，或用 RViz 的 2D Pose Estimate 重新定位。"
         elif state == "offline":
             text = "等待定位监测连接，暂不允许自主导航。"
         elif state == "waiting":
-            text += "。请用 RViz 的 2D Pose Estimate 设置实际位置与朝向。"
+            text += "。请在「三维定位」校正，或用 RViz 的 2D Pose Estimate 设置位置与朝向。"
         if previous != state:
             colors = "background:#fff0ed;color:#aa2417" if alert else "background:#fff6df;color:#854700"
             label.setStyleSheet(colors + ";padding:6px 10px;border-radius:6px;font-weight:bold")
-            if alert:
+            if alert or state == "rechecking":
                 self.append_log("定位", text)
-            if state == "lost" or (state == "offline" and previous in ("valid", "warning")):
+            if state == "lost" or (state == "offline" and previous in ("valid", "warning", "rechecking")):
                 self.patrol.daily.setChecked(False)
                 self.center.auto.setChecked(False)
                 self.center.abort_return()
@@ -819,7 +844,7 @@ class NavLauncherWindow(QMainWindow):
         btn_go = AnimatedButton("前往选中点")
         btn_go.clicked.connect(self.goto_selected_waypoint)
 
-        btn_loc = AnimatedButton("定位到选中点")
+        btn_loc = self.point_pose_button = AnimatedButton("定位到选中点")
         btn_loc.clicked.connect(self.localize_to_selected_waypoint)
 
         btn_topo = AnimatedButton("生成防穿墙拓扑图")
@@ -966,7 +991,31 @@ class NavLauncherWindow(QMainWindow):
     def current_map_yaml(self) -> str:
         return os.path.join(self.current_map_dir(), "map.yaml")
 
+    def _select_localization(self, index):
+        if not self.location_mode.isEnabled():
+            self.location_mode.blockSignals(True)
+            self.location_mode.setCurrentIndex(int(bool(self.primary_session)))
+            self.location_mode.blockSignals(False)
+            return
+        self.primary_session = "g" + secrets.token_hex(10) if index else None
+        self._init_service_specs()
+        self.shadow.stop()
+        self.live_map.set_cloud_mode(bool(self.primary_session))
+        self.auto_pause = bool(self.primary_session) or self.cfg["localization_auto_pause"]
+        for b in (self.localize_button, self.point_pose_button, self.restore_button):
+            b.setEnabled(not index)
+        self.center.auto_pause.setEnabled(not index)
+        self.center.config_info.setText("三维定位设置保存后，下次启动导航生效。严重失位仍会停车。" if index else "")
+        mode = "请停稳等待自动定位" if self.cfg["primary_auto_locate"] else "请确认三维车位"
+        self.append_log("定位方式", f"三维 GICP · 失位自动暂停。启动 Nav2 后{mode}。"
+                        if index else "二维 AMCL · 可在三维定位页辅助校正。")
+
     def _sync_room_controls(self):
+        locked = bool(self._pending_start or any(self._running(k) for k in
+                      ("arbiter", "nav2", "ranger_base", "pose_saver", "fast_lio")))
+        self.location_mode.setEnabled(not locked)
+        self.location_mode.setToolTip("停稳后点「全部停止」再切换定位方式" if locked
+                                      else "三维 GICP 需要当前房间的 scans.pcd，失位自动暂停")
         busy = [self.service_buttons[k][2] for k in sorted(ROOM_SERVICES) if self._running(k)]
         if "nav2" in self._pending_start:
             busy.append("Nav2 等待安全仲裁")
@@ -1057,6 +1106,7 @@ class NavLauncherWindow(QMainWindow):
         return True
 
     def _load_room_data(self):
+        self.shadow.load_room(self.current_map_dir())
         self.live_map.load_room(self.current_map_yaml())
         self.rules.load(self.current_map_dir(), self.live_map.preview)
         self.patrol.load_room(self.current_map_dir())
@@ -1378,7 +1428,19 @@ class NavLauncherWindow(QMainWindow):
             QMessageBox.warning(self, "未找到 2D 地图", f"房间 [{self.current_map_name()}] 尚未生成 2D 地图，请先在「地图构建」页建图并转换。")
             return
 
+        if key == "nav2" and self.primary_session:
+            if not (Path(self.current_map_dir())/"scans.pcd").is_file():
+                self.append_log("三维定位", "当前房间没有 scans.pcd，请选择已保存三维地图的房间。")
+                return
+            pkg = Path(WS_ROOT)/"ros2_ws/install/ranger_nav2/lib/ranger_nav2"
+            if not (pkg/"primary_tracking.py").is_file():
+                self.append_log("三维定位", "请先重新编译 ranger_nav2，再启动三维模式。")
+                return
         if key in ("ranger_base", "nav2") and self._wait_for_arbiter(key):
+            return
+        if (self.primary_session and key in ("ranger_base", "nav2")
+                and not self._running("arbiter")):
+            self.append_log("三维定位", "请先停止其他窗口的仲裁，再由本窗口启动三维导航。")
             return
         if key == "arbiter":
             if self._running("nav2") or self._running("ranger_base"):
@@ -1392,7 +1454,7 @@ class NavLauncherWindow(QMainWindow):
                 self._queue_start(key)
                 return
             self._arbiter_free_stamp = 0.0
-            self.auto_pause = self.cfg["localization_auto_pause"]
+            self.auto_pause = bool(self.primary_session) or self.cfg["localization_auto_pause"]
             mode = "自动暂停" if self.auto_pause else "仅提醒，车辆可能继续行驶"
             self.center.config_info.setText(f"本次启动的定位保护模式为「{mode}」。")
         if key in ROOM_SERVICES and not self._update_active_symlink():
@@ -1421,10 +1483,16 @@ class NavLauncherWindow(QMainWindow):
             rviz = "true" if self.cfg["rviz"] else "false"
             cmd = f"{ROS_SETUP} && exec ros2 launch ranger_nav2 nav2_bringup.launch.py map:={shlex.quote(active_yaml)} cloud_topic:=/livox/lidar use_rviz:={rviz}"
             cmd += f" localization_auto_pause:={str(self.auto_pause).lower()}"
+            if self.primary_session:
+                cmd += f" primary_session:={self.primary_session}"
+                cmd += f" primary_recheck:={str(self.cfg['primary_recheck']).lower()}"
+                cmd += f" primary_auto_locate:={str(self.cfg['primary_auto_locate']).lower()}"
             if custom:
                 cmd += f" params_file:={shlex.quote(custom)}"
         elif key == "pose_saver":
             cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 pose_saver.py --require-match --output {shlex.quote(os.path.join(active_dir, 'last_pose.json'))}"
+            if self.primary_session:
+                cmd += " --ros-args -r /amcl_pose:=/ranger/pose_3d"
         elif key == "tcp_bridge":
             cmd = f"{ROS_SETUP} && exec ros2 run ranger_nav2 mobile_base_nav2_bridge.py --ros-args -p maps_dir:={shlex.quote(active_dir)}"
         elif key == "bag_record":
@@ -1463,12 +1531,25 @@ class NavLauncherWindow(QMainWindow):
         self._set_btn_running(key, True)
         self.append_log(label, "正在启动")
         if key == "nav2":
+            self.live_map.session = self.primary_session or "amcl"
             self.live_map.auto_pause = self.auto_pause
             self.live_map.distance_limit = .01 if self.cfg.get("fine_position") is True else .03
-            self.live_map.load_room(active_yaml)
+            self.live_map.load_room(active_yaml, self.current_map_dir())
             proc.started.connect(self.live_map.start_client)
+            if self.primary_session:
+                proc.started.connect(self._start_primary)
         proc.start("setsid", ["bash", "-lc", cmd])
         self._sync_room_controls()
+
+    def _start_primary(self):
+        if self.primary_session and self._running("nav2"):
+            self.shadow.set_primary(self.primary_session)
+            self.tabs.setCurrentWidget(self.shadow)
+
+    def _show_confirmed_map(self, message, success):
+        if (success and self.primary_session and self.live_map.session == self.primary_session
+                and self.tabs.currentWidget() is self.shadow):
+            self.tabs.setCurrentWidget(self.live_map)
 
     def stop_service(self, key: str):
         if key in self._pending_start:
@@ -1503,6 +1584,11 @@ class NavLauncherWindow(QMainWindow):
         if self.processes.get(key) is not proc:
             return
         del self.processes[key]
+        if key == "nav2" and self.shadow.primary:
+            self.shadow.set_primary(None)
+            self.live_map.session = "amcl"
+        elif key in ("nav2", "livox_nav", "ranger_base") and self.shadow.proc:
+            self.shadow.stop()
         self._set_btn_running(key, False)
         self._sync_room_controls()
         if key == "nav2":
@@ -1516,6 +1602,7 @@ class NavLauncherWindow(QMainWindow):
         self.append_log(self.service_buttons[key][1], f"已停止 (code={code})")
 
     def stop_all_services(self):
+        self.shadow.stop()
         self._cancel_starts()
         self.patrol.daily.setChecked(False)
         self.center.abort_return()
@@ -1646,6 +1733,12 @@ class NavLauncherWindow(QMainWindow):
         page.start_goal()
 
     def _localize_wp(self, wp: dict):
+        if self.primary_session:
+            self.append_log("定位", "三维模式请在「三维定位」确认车位。")
+            return
+        if self.live_map.correcting:
+            self.append_log("定位", "正在核对三维校正结果，请稍候")
+            return
         name = wp.get("label") or f"点位 {wp['id']}"
         cmd = f"{ROS_SETUP} && ros2 run ranger_nav2 set_initial_pose.py --x {wp['x']:.4f} --y {wp['y']:.4f} --yaw {wp['yaw']:.4f}"
         self._run_oneshot(f"定位至 {name}", "bash", ["-lc", cmd], room=True)
@@ -1706,6 +1799,12 @@ class NavLauncherWindow(QMainWindow):
         self.append_log("点位", f"已删除 [{row}] {name}")
 
     def restore_last_pose(self):
+        if self.primary_session:
+            self.append_log("定位", "三维模式请在「三维定位」确认车位。")
+            return
+        if self.live_map.correcting:
+            self.append_log("定位", "正在核对三维校正结果，请稍候")
+            return
         last_file = os.path.join(self.current_map_dir(), "last_pose.json")
         if not os.path.exists(last_file):
             QMessageBox.information(self, "未找到上次位置", f"房间 [{self.current_map_name()}] 尚无 last_pose.json，请先开启自动记录位姿或手动定位。")
@@ -1909,6 +2008,7 @@ class NavLauncherWindow(QMainWindow):
         self.append_log("键盘遥控", "已打开遥控终端")
 
     def closeEvent(self, event):
+        self.shadow.stop()
         self._cancel_starts()
         self.timer.stop()
         self.center.timer.stop()

@@ -29,9 +29,12 @@ def load(path, default):
 
 def preferences(directory):
     defaults = dict(ip="192.168.1.162", can="can0", network="有线连接 2",
-                    threshold=20, rviz=True, port=8443, fine_position=False, localization_auto_pause=True)
+                    threshold=20, rviz=True, port=8443, fine_position=False, localization_auto_pause=True,
+                    primary_recheck=False, primary_auto_locate=True)
     cfg = {**defaults, **load(directory/"settings.json", {})}
     cfg["localization_auto_pause"] = cfg["localization_auto_pause"] is not False
+    cfg["primary_recheck"] = cfg["primary_recheck"] is True
+    cfg["primary_auto_locate"] = cfg["primary_auto_locate"] is True
     return cfg
 
 
@@ -82,18 +85,28 @@ class Center(QTabWidget):
         self.auto_pause = QCheckBox("定位异常时自动暂停（取消勾选后仅提醒）")
         self.auto_pause.setChecked(cfg["localization_auto_pause"])
         self.auto_pause.setToolTip("关闭后，匹配偏低或定位监测通信中断只提醒，车辆可能继续行驶。请核实现场位置。")
+        self.auto_locate = QCheckBox("自动三维定位（停稳后核对车位和朝向，不发车）")
+        self.auto_locate.setChecked(cfg["primary_auto_locate"])
+        self.auto_locate.setToolTip("仅三维 GICP。启动或三维反馈中断后自动搜索，定位不确定时请手动核对。已取消的任务不会恢复。")
+        self.primary_recheck = QCheckBox("短时波动自动复核（先停车，复核通过后自动继续当前任务）")
+        self.primary_recheck.setChecked(cfg["primary_recheck"])
+        self.primary_recheck.setToolTip("仅三维 GICP。短时中断或轻微失配时拦截导航速度，最多复核至上次可靠定位后 1.2 秒。"
+                                        "严重失配、跳变或超时仍取消任务，需停稳后手动确认。")
         self.threshold = spin(5, 60, cfg["threshold"], " %")
         self.port = spin(1024, 65535, cfg["port"], "")
         for title, widget in (("雷达 IP", self.ip), ("雷达网络连接名", self.network),
                               ("底盘 CAN 接口", self.can), ("低电量阈值", self.threshold),
                               ("手机端口", self.port), ("可视化", self.rviz), ("到点容差", self.fine),
-                              ("定位保护", self.auto_pause)):
+                              ("二维定位", self.auto_pause), ("三维定位", self.auto_locate),
+                              ("三维导航", self.primary_recheck)):
             widget.setMinimumHeight(30)
             form.addRow(title, widget)
         v.addLayout(form)
         self.config_info = QLabel("定位保护更改后，请在车停稳时点「全部停止」，再启动导航。")
         self.config_info.setWordWrap(True)
-        v.addLayout(row(button("保存配置", self.store, "primary"), self.config_info, None))
+        save_row = row(button("保存配置", self.store, "primary"), self.config_info)
+        save_row.setStretch(1, 1)
+        v.addLayout(save_row)
         v.addStretch()
         v = self.page("自动回充")
         self.dock = QComboBox()
@@ -148,11 +161,15 @@ class Center(QTabWidget):
                 raise ValueError("请填写有效的 CAN 接口名")
             cfg = dict(ip=ip, can=interface, network=self.network.text().strip(),
                        threshold=self.threshold.value(), port=self.port.value(), rviz=self.rviz.isChecked(),
-                       fine_position=self.fine.isChecked(), localization_auto_pause=self.auto_pause.isChecked())
+                       fine_position=self.fine.isChecked(), localization_auto_pause=self.auto_pause.isChecked(),
+                       primary_recheck=self.primary_recheck.isChecked(),
+                       primary_auto_locate=self.auto_locate.isChecked())
             save(self.files/"settings.json", cfg)
             self.host.cfg = cfg
             self.host._init_service_specs()
-            if self.host.auto_pause != cfg["localization_auto_pause"]:
+            if self.host.primary_session:
+                self.config_info.setText("已保存。停稳后点「全部停止」，重新启动 Nav2 生效。严重失位仍会停车。")
+            elif self.host.auto_pause != cfg["localization_auto_pause"]:
                 current = "自动暂停" if self.host.auto_pause else "仅提醒"
                 self.config_info.setText(f"已保存。当前仍为「{current}」，停稳后点「全部停止」，再启动导航生效。")
             else:

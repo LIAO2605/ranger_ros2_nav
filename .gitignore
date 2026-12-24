@@ -28,3 +28,6 @@ maps/waypoints.json
 .DS_Store
 *.swp
 *.log
+
+# Optional local GICP wheel (Python 3.10)
+.localization3d/

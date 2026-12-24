@@ -3,12 +3,14 @@ import base64
 import json
 import math
 import os
+from pathlib import Path as FilePath
 import select
 import sys
 import time
 import zlib
 
 import rclpy
+from pose_correction import PoseCorrection
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose, NavigateThroughPoses
@@ -25,6 +27,8 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 
 HEADING_LIMIT = math.radians(3)
+REVERSE_TREE = (FilePath(__file__).resolve().parent / "ros2_ws" / "src" /
+                "ranger_nav2" / "config" / "reverse.xml")
 
 
 def emit(kind, **data):
@@ -86,6 +90,8 @@ class MapClient(Node):
         self.guard = {}
         self.guard_stamp = self.guard_epoch = 0
         self.lost_epoch = None
+        self.session = self.declare_parameter("primary_session", "amcl").value
+        self.correction = PoseCorrection(self, emit, self.session)
         self.create_subscription(String, "/ranger/localization_guard", self.on_guard, 1)
         self.create_subscription(OccupancyGrid, "/map", self.on_map,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -135,7 +141,8 @@ class MapClient(Node):
     def on_guard(self, msg):
         try:
             report = json.loads(msg.data)
-            if (not isinstance(report, dict) or type(report.get("stamp")) not in (float, int)
+            if (not isinstance(report, dict) or report.get("session", "amcl") != self.session
+                    or type(report.get("stamp")) not in (float, int)
                     or not 0 <= time.monotonic() - report["stamp"] <= .65
                     or type(report.get("epoch")) is not int
                     or report.get("distance_limit") not in (.01, .03)
@@ -180,7 +187,9 @@ class MapClient(Node):
             self.sample_start = now
         pose, stamp = self.pose_sample()
         guard = self.guard_status()
-        emit("state", rates=self.rates, pose=pose, ready=self.client.server_is_ready(), guard=guard,
+        self.correction.check(pose, stamp)
+        emit("state", rates=self.rates, pose=pose, correction_block=self.correction.blocked(),
+             ready=self.client.server_is_ready(), guard=guard,
              plan=self.plan if now - self.plan_stamp < 4 else [],
              feedback=self.feedback if self.feedback and now - self.feedback["stamp"] < 2 else None)
         if self.canceled_at is not None and (not guard["ready"] or guard["stamp"] > self.canceled_at
@@ -196,6 +205,9 @@ class MapClient(Node):
             self.finish("地图已变化，无法确认到达朝向")
             return
         status = self.guard_status()
+        if (self.auto_pause and status.get("state") == "rechecking"
+                and status.get("epoch") == self.goal_epoch and now < self.check_deadline):
+            return
         if self.auto_pause and status.get("state") in ("lost", "offline"):
             self.finish("定位异常，已暂停到点复核", "localization_lost")
             return
@@ -242,12 +254,14 @@ class MapClient(Node):
                 stamp = self.get_clock().now().to_msg()
                 self.preview.poses.extend(map_pose(point, stamp) for point in cmd["points"])
                 self.preview_dirty = True
+            elif cmd["cmd"] == "correct_pose":
+                self.correction.request(cmd)
             elif cmd["cmd"] == "dock":
                 action = cmd["action"]
                 client = self.dock_services[action]
                 guard = self.guard_status()
                 guard_blocked = self.auto_pause and (not guard["ready"] or guard["epoch"] != cmd.get("epoch"))
-                if action == "start" and (guard_blocked or self.revision != cmd.get("revision")
+                if action == "start" and (self.correction.pending or guard_blocked or self.revision != cmd.get("revision")
                                           or not self.pose_sample()[0]):
                     emit("dock_reply", success=False, action=action, message="地图或定位已变化，未启动对接")
                 elif not client.service_is_ready() or time.monotonic()-cmd["stamp"] > 1:
@@ -265,6 +279,9 @@ class MapClient(Node):
                 self.send(cmd)
 
     def send(self, cmd):
+        if self.correction.pending:
+            self.finish("正在核对初始位置，未发送目标")
+            return
         guard = self.guard_status()
         if self.auto_pause and (guard.get("ready") is not True or guard.get("state") not in ("valid", "warning")
                 or guard.get("epoch") != cmd.get("epoch")):
@@ -273,6 +290,10 @@ class MapClient(Node):
         if (self.grid is None or cmd["revision"] != self.revision or not self.pose_sample()[0]
                 or not self.client.server_is_ready() or time.monotonic() - cmd["stamp"] > 1):
             self.finish("地图、定位或服务已变化，请重新选点")
+            return
+        reverse = cmd.get("reverse", False)
+        if type(reverse) is not bool or (reverse and ("route" in cmd or not REVERSE_TREE.is_file())):
+            self.finish("本次倒车不可用，未下发导航目标")
             return
         points = cmd.get("route", [cmd["goal"]])
         if not points or any(len(p) != 3 or not all(map(math.isfinite, p)) for p in points):
@@ -291,6 +312,8 @@ class MapClient(Node):
         else:
             client = self.client
             goal = NavigateToPose.Goal()
+            if reverse:
+                goal.behavior_tree = str(REVERSE_TREE)
             goal.pose = map_pose(points[0], stamp)
             self.route_size = 0
         self.goal_yaw = angle

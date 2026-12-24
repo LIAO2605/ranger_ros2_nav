@@ -87,6 +87,10 @@ fi
 EOF
 fi
 
+if ! bash "${SCRIPT_DIR}/install_3d.sh"; then
+  echo "可选三维对照依赖未就绪，可稍后运行 bash install_3d.sh 重试。"
+fi
+
 echo "=== [5/5] 生成桌面一键控制台快捷方式 ==="
 install_desktop
 

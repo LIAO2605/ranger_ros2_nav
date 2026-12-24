@@ -8,6 +8,7 @@ ROS 2 Humble 多源速度仲裁节点。
   - 提供软件急停服务 /cmd_vel_arbiter/set_estop (std_srvs/SetBool)，激活后强制锁死输出 0
 """
 import time
+import signal
 import math
 import json
 from pathlib import Path
@@ -63,7 +64,11 @@ class CmdVelArbiter(Node):
         self.last_source = "idle"
         self.require_localization = self.declare_parameter(
             "require_localization", self.output_topic == "/cmd_vel/arbitrated").value
+        self.primary_session = self.declare_parameter("primary_session", "amcl").value
+        if self.primary_session != "amcl":
+            self.require_localization = True
         self.guard_until = 0.
+        self.recheck_until = 0.
         self.guard_epoch = None
         self.guard_stamp = 0.
         self.expired_epoch = None
@@ -148,6 +153,9 @@ class CmdVelArbiter(Node):
         self._navigation_allowed(now)
         try:
             state = json.loads(msg.data)
+            if (state.get("session", "amcl") != self.primary_session or
+                    (self.primary_session != "amcl" and state.get("ready") and not state.get("primary_active"))):
+                raise ValueError
             stamp, epoch = state["stamp"], state["epoch"]
             if (type(epoch) is not int or type(stamp) not in (float, int)
                     or not 0 <= now - stamp < .65):
@@ -161,6 +169,8 @@ class CmdVelArbiter(Node):
                 self.latest.pop("nav_alt", None)
             self.guard_epoch = epoch
             self.guard_until = 0.
+            # A hold closes the velocity gate but still needs the guard heartbeat.
+            self.recheck_until = stamp + .65 if state.get("state") == "rechecking" else 0.
             if state.get("state") == "lost" or self.count_publishers(self.guard_sub.topic_name) > 1:
                 self.expired_epoch = epoch
             if self.expired_epoch == epoch and state.get("ready"):
@@ -177,8 +187,9 @@ class CmdVelArbiter(Node):
     def _navigation_allowed(self, now):
         if not self.require_localization:
             return True
-        if self.guard_until and now >= self.guard_until:
-            self.guard_until = 0.
+        expiry = self.guard_until or self.recheck_until
+        if expiry and now >= expiry:
+            self.guard_until = self.recheck_until = 0.
             self.expired_epoch = self.guard_epoch
             self.latest.pop("nav", None)
             self.latest.pop("nav_alt", None)
@@ -248,16 +259,27 @@ class CmdVelArbiter(Node):
 
 
 def main():
-    rclpy.init()
+    # Keep the ROS context alive through the final stop message.
+    from rclpy.signals import SignalHandlerOptions
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = CmdVelArbiter()
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+        node.estop_latched = True
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+        while not stopping and rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=.02)
     finally:
-        node.cmd_pub.publish(Twist())
+        if rclpy.ok():
+            node.cmd_pub.publish(Twist())
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

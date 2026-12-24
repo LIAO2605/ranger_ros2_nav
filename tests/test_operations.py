@@ -139,6 +139,10 @@ class Operations(unittest.TestCase):
         w, c = self.w, self.c
         self.assertTrue(c.auto_pause.isChecked())
         self.assertIn("require_localization:=true", w.service_cmds["arbiter"])
+        self.assertFalse(c.primary_recheck.isChecked())
+        self.assertTrue(c.auto_locate.isChecked())
+        c.auto_locate.setChecked(False)
+        c.primary_recheck.setChecked(True)
         c.auto_pause.setChecked(False)
         with patch.object(w, "_running", side_effect=lambda key: key in ("arbiter", "nav2")):
             c.store()
@@ -146,6 +150,8 @@ class Operations(unittest.TestCase):
         self.assertTrue(self.m.auto_pause)
         self.assertIn("全部停止", c.config_info.text())
         self.assertFalse(ui.preferences(w.console_dir)["localization_auto_pause"])
+        self.assertTrue(ui.preferences(w.console_dir)["primary_recheck"])
+        self.assertFalse(ui.preferences(w.console_dir)["primary_auto_locate"])
         self.assertIn("require_localization:=false", w.service_cmds["arbiter"])
         w._arbiter_free_stamp = time.monotonic()
         with patch.object(w, "_start_estop_client"), patch.object(w, "_launch_service") as launch:
@@ -158,6 +164,8 @@ class Operations(unittest.TestCase):
         with patch.object(ui.QProcess, "start") as start:
             w.start_service("nav2")
         self.assertIn("localization_auto_pause:=false", start.call_args.args[1][-1])
+        self.assertNotIn("primary_recheck", start.call_args.args[1][-1])
+        self.assertNotIn("primary_auto_locate", start.call_args.args[1][-1])
         self.assertFalse(self.m.auto_pause)
         w._on_service_finished("nav2", w.processes["nav2"], 0)
         w.estop_active = None
