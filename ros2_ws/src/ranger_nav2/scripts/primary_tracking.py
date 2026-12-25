@@ -145,6 +145,10 @@ class PrimaryTracking:
 
     def watchdog(self):
         # Called by the existing 10 Hz authorization heartbeat; do not recurse.
+        # Keep the advisory map->odom correction alive from the heartbeat as
+        # well as the 50 ms timer.  If match callbacks are busy, Nav2 must not
+        # see a several-hundred-millisecond TF hole between timer callbacks.
+        self.publish_advisory_tf()
         if not self.active:
             return
         if self.guard.state.locked:
