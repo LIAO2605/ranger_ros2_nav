@@ -548,7 +548,10 @@ class NavLauncherWindow(QMainWindow):
     def _init_service_specs(self):
         # Keep the running arbiter, Nav2 guard and UI client on one policy.
         # Saving a preference never releases a running or paused task.
-        requested = bool(self.primary_session) or self.cfg["localization_auto_pause"]
+        # The safety policy is an explicit user preference in both AMCL and
+        # GICP modes. GICP still reports quality when this is off, but it does
+        # not silently take control of the velocity gate.
+        requested = self.cfg["localization_auto_pause"]
         if (not self._pending_start and self.estop_active is None
                 and not any(self._running(k) for k in ("arbiter", "nav2", "ranger_base"))):
             self.auto_pause = requested
@@ -690,6 +693,9 @@ class NavLauncherWindow(QMainWindow):
         self.tabs.addTab(self._build_tools_page(), "设备与调试")
         self.center = Center(self)
         self.tabs.addTab(self.center, "系统中心")
+        from sybd_panel import HandEyePanel
+        self.tabs.addTab(HandEyePanel(AnimatedButton), "手眼标定")
+        self.tabs.tabBar().setStyleSheet("QTabBar::tab:last { padding: 10px 1px; }")
         root.addWidget(self.tabs, 1)
         self.header = ConsoleHeader(self, {**self.map_buttons, "刷新": btn_refresh})
         self.setMenuWidget(self.header)
@@ -1001,13 +1007,14 @@ class NavLauncherWindow(QMainWindow):
         self._init_service_specs()
         self.shadow.stop()
         self.live_map.set_cloud_mode(bool(self.primary_session))
-        self.auto_pause = bool(self.primary_session) or self.cfg["localization_auto_pause"]
+        self.auto_pause = self.cfg["localization_auto_pause"]
         for b in (self.localize_button, self.point_pose_button, self.restore_button):
             b.setEnabled(not index)
-        self.center.auto_pause.setEnabled(not index)
-        self.center.config_info.setText("三维定位设置保存后，下次启动导航生效。严重失位仍会停车。" if index else "")
+        self.center.auto_pause.setEnabled(True)
+        self.center.config_info.setText("三维 GICP 仍会显示定位质量。是否自动暂停由配置中心的开关决定。" if index else "")
         mode = "请停稳等待自动定位" if self.cfg["primary_auto_locate"] else "请确认三维车位"
-        self.append_log("定位方式", f"三维 GICP · 失位自动暂停。启动 Nav2 后{mode}。"
+        protection = "失位自动暂停" if self.cfg["localization_auto_pause"] else "失位仅提醒"
+        self.append_log("定位方式", f"三维 GICP · {protection}。启动 Nav2 后{mode}。"
                         if index else "二维 AMCL · 可在三维定位页辅助校正。")
 
     def _sync_room_controls(self):
@@ -1015,7 +1022,9 @@ class NavLauncherWindow(QMainWindow):
                       ("arbiter", "nav2", "ranger_base", "pose_saver", "fast_lio")))
         self.location_mode.setEnabled(not locked)
         self.location_mode.setToolTip("停稳后点「全部停止」再切换定位方式" if locked
-                                      else "三维 GICP 需要当前房间的 scans.pcd，失位自动暂停")
+                                      else ("三维 GICP 需要当前房间的 scans.pcd，失位自动暂停"
+                                            if self.cfg["localization_auto_pause"]
+                                            else "三维 GICP 需要当前房间的 scans.pcd，失位仅提醒"))
         busy = [self.service_buttons[k][2] for k in sorted(ROOM_SERVICES) if self._running(k)]
         if "nav2" in self._pending_start:
             busy.append("Nav2 等待安全仲裁")
@@ -1454,7 +1463,7 @@ class NavLauncherWindow(QMainWindow):
                 self._queue_start(key)
                 return
             self._arbiter_free_stamp = 0.0
-            self.auto_pause = bool(self.primary_session) or self.cfg["localization_auto_pause"]
+            self.auto_pause = self.cfg["localization_auto_pause"]
             mode = "自动暂停" if self.auto_pause else "仅提醒，车辆可能继续行驶"
             self.center.config_info.setText(f"本次启动的定位保护模式为「{mode}」。")
         if key in ROOM_SERVICES and not self._update_active_symlink():

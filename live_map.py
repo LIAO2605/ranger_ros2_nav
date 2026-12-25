@@ -340,7 +340,7 @@ class LiveMapPage(QWidget):
     def __init__(self, can_drive):
         super().__init__()
         self.can_drive = can_drive
-        self.auto_pause = True
+        self.auto_pause = False
         self.session = "amcl"
         self.distance_limit = .03
         self.cloud_mode = False
@@ -746,6 +746,8 @@ class LiveMapPage(QWidget):
             label += (f"，当前匹配 {score:.0%}" if report.get("state") == "lost" else f" {score:.0%}")
         if report.get("ready"):
             label += f"   ·   到点容差 {report['distance_limit']*100:.0f} 厘米"
+        elif not self.auto_pause and report.get("state") in ("lost", "rechecking", "offline"):
+            label += "   ·   保留最后校正，继续使用轮速里程计"
         return prefix + label
 
     def blocked(self):

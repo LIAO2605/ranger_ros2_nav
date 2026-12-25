@@ -108,6 +108,10 @@ class GlobalSearch:
 
 class Matcher:
     def __init__(self, path):
+        # GICP is a companion process to Nav2.  One native worker keeps the
+        # controller responsive on the robot computer while the advisory TF
+        # fallback covers the occasional slower registration frame.
+        self.gicp_threads = 1
         self.target = read_map(path)
         if len(self.target) < 500 or np.max(np.abs(self.target)) > 10000:
             raise ValueError("地图点太少或坐标异常")
@@ -139,18 +143,20 @@ class Matcher:
             crop = self.target[idx]
             if not global_search:
                 self.local_map, self.local_index = small_gicp.preprocess_points(
-                    crop, downsampling_resolution=.12, num_threads=2)
+                    crop, downsampling_resolution=.12, num_threads=self.gicp_threads)
                 self.local_center = center.copy()
         for vox, dist in (((.25, .70), (.12, .30)) if global_search else ((.12, .38),)):
             if global_search:
                 args = (crop, src)
                 options = dict(downsampling_resolution=vox)
             else:
-                scan, _ = small_gicp.preprocess_points(src, downsampling_resolution=vox, num_threads=2)
+                scan, _ = small_gicp.preprocess_points(src, downsampling_resolution=vox,
+                                                       num_threads=self.gicp_threads)
                 args = (self.local_map, scan, self.local_index)
                 options = {}
             res = small_gicp.align(*args, init_T_target_source=seed, registration_type="GICP",
-                                   max_correspondence_distance=dist, num_threads=2, max_iterations=32,
+                                   max_correspondence_distance=dist, num_threads=self.gicp_threads,
+                                   max_iterations=32,
                                    **options)
             seed = res.T_target_source
             if not np.isfinite(seed).all():

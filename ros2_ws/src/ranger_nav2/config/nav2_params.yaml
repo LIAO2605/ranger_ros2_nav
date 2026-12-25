@@ -32,7 +32,9 @@ bt_navigator:
     global_frame: map
     robot_base_frame: base_link
     odom_topic: /odom
-    bt_loop_duration: 10
+    # The controller runs at 20 Hz. A 20 Hz behavior-tree tick avoids
+    # busy-looping the navigator and leaves CPU for costmaps and GICP.
+    bt_loop_duration: 50
     default_server_timeout: 120  # Allow a 20 Hz controller to acknowledge cancellation.
 
 controller_server:
@@ -42,7 +44,7 @@ controller_server:
     min_x_velocity_threshold: 0.001
     min_y_velocity_threshold: 0.001
     min_theta_velocity_threshold: 0.001
-    failure_tolerance: 0.3
+    failure_tolerance: 0.6
     progress_checker_plugin: "progress_checker"
     goal_checker_plugins: ["general_goal_checker"]
     controller_plugins: ["FollowPath"]
@@ -78,20 +80,20 @@ controller_server:
       decel_lim_x: -0.6
       decel_lim_y: 0.0
       decel_lim_theta: -1.0
-      vx_samples: 31
+      vx_samples: 21
       vy_samples: 1
-      vtheta_samples: 25
-      sim_time: 1.5
+      vtheta_samples: 21
+      sim_time: 1.2
       linear_granularity: 0.05
       angular_granularity: 0.025
-      transform_tolerance: 0.2
+      transform_tolerance: 0.4
       xy_goal_tolerance: 0.03
       trans_stopped_velocity: 0.05
       rot_stopped_velocity: 0.15
       short_circuit_trajectory_evaluation: true
       critics: ["Oscillation", "BaseObstacle", "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
       BaseObstacle.scale: 0.5
-      PathAlign.scale: 6.0
+      PathAlign.scale: 4.0
       # Direction is fixed per controller. Only the explicit reverse goal tree
       # selects the separate low-speed controller built at launch.
       GoalAlign.class: "ranger_nav2::ArrivalCritic"

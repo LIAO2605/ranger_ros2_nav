@@ -432,7 +432,7 @@ class ShadowPanel(QWidget):
         if preview:
             proc.start("/usr/bin/python3", ["-u", *args])
         else:
-            proc.start("/bin/bash", ["-c", 'source /opt/ros/humble/setup.bash && exec /usr/bin/python3 -u "$@"',
+            proc.start("/bin/bash", ["-c", 'source /opt/ros/humble/setup.bash && export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 && exec nice -n 15 /usr/bin/python3 -u "$@"',
                                      "shadow", *args])
 
     def read(self, proc):

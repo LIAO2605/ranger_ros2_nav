@@ -29,8 +29,11 @@ def load(path, default):
 
 def preferences(directory):
     defaults = dict(ip="192.168.1.162", can="can0", network="有线连接 2",
-                    threshold=20, rviz=True, port=8443, fine_position=False, localization_auto_pause=True,
-                    primary_recheck=False, primary_auto_locate=True)
+                    threshold=20, rviz=True, port=8443, fine_position=False, localization_auto_pause=False,
+                    # In 3D GICP mode, brief message/TF gaps should first hold
+                    # the speed command and verify the pose again.  A full
+                    # manual relocalization remains required for real loss.
+                    primary_recheck=True, primary_auto_locate=True)
     cfg = {**defaults, **load(directory/"settings.json", {})}
     cfg["localization_auto_pause"] = cfg["localization_auto_pause"] is not False
     cfg["primary_recheck"] = cfg["primary_recheck"] is True
@@ -82,9 +85,9 @@ class Center(QTabWidget):
         self.fine = QCheckBox("1 厘米精调（实验）")
         self.fine.setChecked(cfg.get("fine_position") is True)
         self.fine.setToolTip("默认容差 3 厘米。精调会增加计算负担，定位读数不代表实车绝对精度。重启 Nav2 后生效。")
-        self.auto_pause = QCheckBox("定位异常时自动暂停（取消勾选后仅提醒）")
+        self.auto_pause = QCheckBox("定位异常时自动暂停（关闭后继续导航）")
         self.auto_pause.setChecked(cfg["localization_auto_pause"])
-        self.auto_pause.setToolTip("关闭后，匹配偏低或定位监测通信中断只提醒，车辆可能继续行驶。请核实现场位置。")
+        self.auto_pause.setToolTip("关闭后，匹配偏低或定位监测通信中断只提醒，保留最后一次三维校正并继续使用轮速里程计导航。请现场看护车辆。")
         self.auto_locate = QCheckBox("自动三维定位（停稳后核对车位和朝向，不发车）")
         self.auto_locate.setChecked(cfg["primary_auto_locate"])
         self.auto_locate.setToolTip("仅三维 GICP。启动或三维反馈中断后自动搜索，定位不确定时请手动核对。已取消的任务不会恢复。")
@@ -168,7 +171,8 @@ class Center(QTabWidget):
             self.host.cfg = cfg
             self.host._init_service_specs()
             if self.host.primary_session:
-                self.config_info.setText("已保存。停稳后点「全部停止」，重新启动 Nav2 生效。严重失位仍会停车。")
+                mode = "自动暂停" if cfg["localization_auto_pause"] else "仅提醒"
+                self.config_info.setText(f"已保存为「{mode}」。停稳后点「全部停止」，重新启动 Nav2 生效。")
             elif self.host.auto_pause != cfg["localization_auto_pause"]:
                 current = "自动暂停" if self.host.auto_pause else "仅提醒"
                 self.config_info.setText(f"已保存。当前仍为「{current}」，停稳后点「全部停止」，再启动导航生效。")

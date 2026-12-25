@@ -60,6 +60,10 @@ class PrimaryTracking:
         self.sent_stamps = deque(maxlen=150)
         self.conflict = False
         self.tf = TransformBroadcaster(guard)
+        # In advisory-only mode, keep the last trusted map-to-odom correction
+        # alive while wheel odometry carries the robot through a brief GICP
+        # dropout. Auto-pause mode deliberately does not use this fallback.
+        self.advisory_timer = guard.create_timer(.05, self.publish_advisory_tf)
         self.pose_pub = guard.create_publisher(PoseWithCovarianceStamped, "/ranger/pose_3d", 5)
         prefix = "/ranger/primary/" + session
         self.matches = guard.create_subscription(String, prefix+"/match", self.receive, 3)
@@ -263,7 +267,18 @@ class PrimaryTracking:
             if self.rechecking and ns < self.hold_ns:
                 return
             stamp = Time(nanoseconds=ns)
-            tr = g.tf.lookup_transform("odom", "base_link", stamp).transform
+            try:
+                tr = g.tf.lookup_transform("odom", "base_link", stamp).transform
+            except TransformException:
+                # Sensor and wheel messages are close in time but are not
+                # phase-locked.  Accept only a fresh odometry sample within
+                # 250 ms, never an arbitrary latest transform.
+                latest_msg = g.tf.lookup_transform("odom", "base_link", Time())
+                latest = latest_msg.transform
+                latest_ns = Time.from_msg(latest_msg.header.stamp).nanoseconds
+                if not latest_ns or abs(latest_ns - ns) > 250_000_000:
+                    raise
+                tr = latest
             p, q = tr.translation, tr.rotation
             odom = [p.x, p.y, math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))]
             if not valid_pose(odom):
@@ -346,17 +361,7 @@ class PrimaryTracking:
         g.tick()
 
     def publish(self, pose):
-        now = self.guard.get_clock().now().nanoseconds
-        tf = TransformStamped()
-        tf.header.frame_id, tf.child_frame_id = "map", "odom"
-        # A short forward tolerance lets Nav2 compose continuous wheel TF between scans.
-        stamp = now + 160_000_000
-        self.sent_stamps.append(stamp)
-        tf.header.stamp = Time(nanoseconds=stamp).to_msg()
-        t, q = tf.transform.translation, tf.transform.rotation
-        t.x, t.y, angle = self.last_tf
-        q.z, q.w = math.sin(angle/2), math.cos(angle/2)
-        self.tf.sendTransform(tf)
+        self._publish_tf()
         out = PoseWithCovarianceStamped()
         out.header.frame_id, out.header.stamp = "map", Time(nanoseconds=self.last_ns).to_msg()
         out.pose.pose.position.x, out.pose.pose.position.y, angle = map(float, pose)
@@ -365,3 +370,26 @@ class PrimaryTracking:
         out.pose.covariance[0] = out.pose.covariance[7] = .1**2
         out.pose.covariance[35] = math.radians(5)**2
         self.pose_pub.publish(out)
+
+    def publish_advisory_tf(self, force=False):
+        """Republish the last trusted correction for advisory-only navigation."""
+        if self.guard.auto_pause or self.last_tf is None:
+            return
+        now = self.guard.get_clock().now().nanoseconds
+        if not force and self.sent_stamps and now - self.sent_stamps[-1] < 40_000_000:
+            return
+        self._publish_tf(now)
+
+    def _publish_tf(self, stamp=None):
+        if self.last_tf is None:
+            return
+        if stamp is None:
+            stamp = self.guard.get_clock().now().nanoseconds
+        tf = TransformStamped()
+        tf.header.frame_id, tf.child_frame_id = "map", "odom"
+        self.sent_stamps.append(stamp)
+        tf.header.stamp = Time(nanoseconds=stamp).to_msg()
+        t, q = tf.transform.translation, tf.transform.rotation
+        t.x, t.y, angle = self.last_tf
+        q.z, q.w = math.sin(angle/2), math.cos(angle/2)
+        self.tf.sendTransform(tf)

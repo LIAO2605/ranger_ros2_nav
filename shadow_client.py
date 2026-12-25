@@ -10,7 +10,10 @@ import sys
 import time
 
 if __name__ == "__main__":
-    os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="2")
+    # Keep the launcher limit in effect.  The matcher runs beside Nav2, so
+    # letting its BLAS/OpenMP workers expand can starve the 20 Hz controller.
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import numpy as np
 
@@ -132,10 +135,26 @@ def run(path, source, matcher, session):
     tf = Buffer()
     listener = TransformListener(tf, node, spin_thread=True)
 
-    def lookup(parent, child, ns):
+    def lookup(parent, child, ns, tolerance_ns=250_000_000):
+        """Look up a transform at a sensor stamp, with a bounded fresh fallback.
+
+        The Mid-360 and the wheel odometry are published by different DDS
+        paths.  A perfectly equal timestamp is therefore not guaranteed even
+        when both messages describe the same short interval.  Falling back to
+        the newest transform is safe here only when it is close to the scan
+        stamp.  Keeping the bound explicit prevents an old odometry sample
+        from being accepted as a localization measurement.
+        """
         try:
             return matrix(tf.lookup_transform(parent, child, Time(nanoseconds=ns)).transform)
         except TransformException:
+            try:
+                latest = tf.lookup_transform(parent, child, Time())
+                latest_ns = Time.from_msg(latest.header.stamp).nanoseconds
+                if latest_ns and abs(latest_ns - ns) <= tolerance_ns:
+                    return matrix(latest.transform)
+            except TransformException:
+                pass
             return None
 
     last_ns = 0

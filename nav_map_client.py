@@ -57,7 +57,7 @@ def map_pose(point, stamp):
 class MapClient(Node):
     def __init__(self):
         super().__init__("ranger_console_map")
-        self.auto_pause = self.declare_parameter("localization_auto_pause", True).value
+        self.auto_pause = self.declare_parameter("localization_auto_pause", False).value
         self.configured_limit = self.declare_parameter("distance_limit", .03).value
         self.samples = {"scan": 0, "odom": 0, "imu": 0}
         self.rates = {}

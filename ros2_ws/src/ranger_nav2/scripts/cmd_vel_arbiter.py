@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ROS 2 Humble 多源速度仲裁节点。
+ROS 2 Humble 速度仲裁节点 (移植自 suvrobot11/cmd_vel_arbiter)。
 功能：
   - 按优先级仲裁多路速度指令：safety (100) > teleop (80) > nav (20)
   - 每路输入 0.25s 超时自动失效，来源切换或全部超时自动下发 0 速度停车
@@ -42,7 +42,7 @@ class CmdVelArbiter(Node):
         super().__init__("cmd_vel_arbiter")
         self.declare_parameter("output_topic", "/cmd_vel")
         self.declare_parameter("publish_rate", 50.0)
-        self.declare_parameter("timeout_sec", 0.25)
+        self.declare_parameter("timeout_sec", 0.40)
 
         self.output_topic = self.get_parameter("output_topic").value
         self.publish_rate = float(self.get_parameter("publish_rate").value)
@@ -62,19 +62,26 @@ class CmdVelArbiter(Node):
             self.create_timer(.3, self.read_zones)
         self.estop_latched = False
         self.last_source = "idle"
-        self.require_localization = self.declare_parameter(
-            "require_localization", self.output_topic == "/cmd_vel/arbitrated").value
+        self.require_localization = self.declare_parameter("require_localization", False).value
         self.primary_session = self.declare_parameter("primary_session", "amcl").value
-        if self.primary_session != "amcl":
-            self.require_localization = True
+        # Advisory mode may continue through a brief GICP dropout, but it must
+        # never drive before the first 3-D pose has been confirmed.  This
+        # prevents Nav2 from starting with no map->odom transform at startup.
+        self.require_initial_localization = self.declare_parameter(
+            "require_initial_localization", self.primary_session != "amcl").value is True
+        self.initial_localization_ready = self.primary_session == "amcl"
+        # GICP has its own quality stream, but the console preference decides
+        # whether that stream is allowed to gate velocity. Do not force a
+        # hidden stop in 3D mode when advisory-only mode is selected.
         self.guard_until = 0.
         self.recheck_until = 0.
         self.guard_epoch = None
         self.guard_stamp = 0.
         self.expired_epoch = None
-        if self.require_localization:
+        if self.require_localization or self.require_initial_localization:
             self.guard_sub = self.create_subscription(String, "/ranger/localization_guard", self._on_guard, 1)
-            self.guard_fault = self.create_publisher(String, "/cmd_vel_arbiter/guard_timeout", 1)
+            if self.require_localization:
+                self.guard_fault = self.create_publisher(String, "/cmd_vel_arbiter/guard_timeout", 1)
 
         # (name, topic, priority, max_vx, max_vy, max_wz)
         self.sources = [
@@ -100,7 +107,8 @@ class CmdVelArbiter(Node):
         self.create_timer(1.0 / self.publish_rate, self._tick)
 
         self.get_logger().info(
-            f"cmd_vel_arbiter 已启动: safety > teleop > nav -> {self.output_topic} ({self.publish_rate:.0f}Hz)"
+            f"cmd_vel_arbiter 已启动: safety > teleop > nav -> {self.output_topic} ({self.publish_rate:.0f}Hz), "
+            f"定位保护={'开启' if self.require_localization else '仅提醒'}"
         )
 
     def read_zones(self):
@@ -164,6 +172,16 @@ class CmdVelArbiter(Node):
                     (self.guard_epoch is not None and epoch < self.guard_epoch)):
                 return
             self.guard_stamp = stamp
+            if (self.require_initial_localization and not self.initial_localization_ready):
+                confirmed = (state.get("primary_active") is True and state.get("ready") is True
+                             and state.get("state") in ("valid", "warning"))
+                if confirmed:
+                    self.initial_localization_ready = True
+                    self.get_logger().info("首次三维车位已确认，解除启动前速度保护")
+                else:
+                    self.latest.pop("nav", None)
+                    self.latest.pop("nav_alt", None)
+                    return
             if self.guard_epoch != epoch:
                 self.latest.pop("nav", None)
                 self.latest.pop("nav_alt", None)
@@ -173,18 +191,20 @@ class CmdVelArbiter(Node):
             self.recheck_until = stamp + .65 if state.get("state") == "rechecking" else 0.
             if state.get("state") == "lost" or self.count_publishers(self.guard_sub.topic_name) > 1:
                 self.expired_epoch = epoch
-            if self.expired_epoch == epoch and state.get("ready"):
+            if self.require_localization and self.expired_epoch == epoch and state.get("ready"):
                 self.guard_fault.publish(String(data=str(epoch)))
             if (state["ready"] is True and state["state"] in ("valid", "warning")
                     and epoch != self.expired_epoch):
                 self.guard_until = stamp + .65
         except (KeyError, ValueError, TypeError):
             self.guard_until = 0.
-        if not self.guard_until:
+        if self.require_localization and not self.guard_until:
             self.latest.pop("nav", None)
             self.latest.pop("nav_alt", None)
 
     def _navigation_allowed(self, now):
+        if self.require_initial_localization and not self.initial_localization_ready:
+            return False
         if not self.require_localization:
             return True
         expiry = self.guard_until or self.recheck_until
@@ -246,12 +266,15 @@ class CmdVelArbiter(Node):
                     break
 
         if active != self.last_source:
-            self.get_logger().info(f"速度控制权切换: {self.last_source} -> {active}")
-            # 切换来源时先插一帧 0 速度，防止突变
-            self.cmd_pub.publish(Twist())
+            previous = self.last_source
+            self.get_logger().info(f"速度控制权切换: {previous} -> {active}")
+            # Nav2 的速度平滑器已经限制了加速度。不要在普通的
+            # nav↔idle 短暂切换中再插入一帧零速度，否则控制器掉一帧
+            # 就会被放大成肉眼可见的顿挫。安全源切入或退出时仍先发零。
+            if active in ("safety", "estop_latched") or previous in ("safety", "estop_latched"):
+                self.cmd_pub.publish(Twist())
             self.last_source = active
-        else:
-            self.cmd_pub.publish(out)
+        self.cmd_pub.publish(out)
 
         status_msg = String()
         status_msg.data = active

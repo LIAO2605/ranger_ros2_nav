@@ -97,7 +97,10 @@ public:
       // Near a half-turn either direction is equivalent. Don't reverse on
       // wrap-around noise while the wheels are still turning into place.
       const double previous = was_final ? target_w_ : vel.theta;
-      target_w_ = 1.9 * yaw_error_;
+      // Once the requested heading is within the goal tolerance, stop
+      // commanding tiny alternating spins.  StoppedGoalChecker still verifies
+      // the final heading before reporting success.
+      target_w_ = std::abs(yaw_error_) <= 0.035 ? 0.0 : 1.6 * yaw_error_;
       if (std::abs(yaw_error_) > 3.10 && std::abs(previous) > 0.04) {
         target_w_ = std::copysign(target_w_, previous);
       }
